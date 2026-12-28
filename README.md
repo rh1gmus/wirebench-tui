@@ -150,3 +150,7 @@ tests/e2e.sh      # drives the built binary; needs python3, curl and tmux
 ```
 
 More: [architecture](_shared/architecture.md), [CLI contract](_shared/cli-contract.md), [design system](_shared/design-system.md).
+
+## License
+
+[GPL-3.0](LICENSE)
