@@ -1,6 +1,22 @@
-# wirebench-tui
+<div align="center">
 
-**Postman's layout, in your terminal, on your own files.** Send HTTP, gRPC, JSON-RPC and webhook requests, replay whole captures, and see exactly what changed between two runs.
+# 🩸 wirebench-tui
+
+**Postman's layout, in your terminal, on your own files.**
+
+*A keyboard-first API workbench, built in Blood.*
+
+![version](https://img.shields.io/badge/version-0.1.0-8B0000)
+![language](https://img.shields.io/badge/built%20in-Blood-B00020)
+![platform](https://img.shields.io/badge/platform-Linux%20x86--64-0B0D10)
+![protocols](https://img.shields.io/badge/protocols-4-D29922)
+![license](https://img.shields.io/badge/license-GPL--3.0-6E7681)
+
+</div>
+
+---
+
+Send HTTP, gRPC, JSON-RPC and webhook requests, replay whole captures, and see exactly what changed between two runs.
 
 ![The workbench: requests on the left, the request line and tabs above the response](docs/workbench.svg)
 
@@ -11,7 +27,7 @@
 - **Made for CI too.** The same engine runs headless, with JSON or JUnit reports and fixed exit codes.
 
 > [!NOTE]
-> Version 0.1.0, written in [Blood](https://github.com/anomalyco/blood), a pre-alpha language. Linux only. Read [the limits](#limits) before you rely on it.
+> [Blood](https://github.com/anomalyco/blood) is a pre-alpha language. Read [the limits](#limits) before you rely on it.
 
 ## Quick start
 
