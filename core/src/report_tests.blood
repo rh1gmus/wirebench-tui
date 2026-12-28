@@ -1,0 +1,29 @@
+namespace wb.report
+
+fn sample() -> (Vec<wb.ReplayResult>, Vec<wb.engine.baseline.Comparison>) {
+    let base: Vec<wb.ReplayResult> = [wb.ReplayResult { envelope_id: "a<1>", status_code: 200, body: r#"{"n":1}"# }]
+    let run: Vec<wb.ReplayResult> = [
+        wb.ReplayResult { envelope_id: "a<1>", status_code: 200, latency_ms: 1042, body: r#"{"n":2}"# },
+        wb.ReplayResult { envelope_id: "b", error: "refused \"x\"" },
+    ]
+    let cs = wb.engine.baseline.compare_all(base, run, .{}, wb.codec.redact.Policy.default(), false)
+    (run, cs)
+}
+
+test "the json report parses and counts" {
+    let s = sample()
+    let v = wb.codec.json.parse(replay_json(s.0, s.1, 3))?
+    let sum = wb.codec.json.member(v, "summary") ?? fail std.NotFound {}
+    assert wb.codec.json.u64_member(sum, "failed") == 1
+    assert wb.codec.json.u64_member(sum, "input_problems") == 3
+    assert wb.codec.json.parse(diff_json(s.1))? is .Object { .. }
+}
+
+test "junit escapes names and reports drift and errors" {
+    let s = sample()
+    let x = junit(s.0, s.1)
+    assert x.contains("tests=\"2\" failures=\"1\" errors=\"1\"")
+    assert x.contains("name=\"a&lt;1&gt;\" time=\"1.042\"")
+    assert x.contains("changed $$.n: 1 -&gt; 2")
+    assert x.contains("message=\"refused &quot;x&quot;\"")
+}

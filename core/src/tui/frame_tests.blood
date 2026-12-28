@@ -1,0 +1,35 @@
+namespace wb.tui.frame
+
+test "text is clipped to its limit and the frame" {
+    let f = Frame.new(6, 2)
+    assert f.text(1, 0, "abcdef", .{}, 3) == 3
+    assert f.text(4, 1, "xyz", .{}, 99) == 2
+    assert f.lines().view_of() == [" abc  ", "    xy"]
+    assert f.text(0, 9, "x", .{}, 9) == 0
+}
+
+test "control characters never reach the terminal" {
+    let f = Frame.new(8, 1)
+    f.text(0, 0, "a\u{1b}[31m\u{9b}b", .{}, 99)
+    assert f.lines()[0] == "a [31m b"
+}
+
+test "wide characters take two columns and are never cut in half" {
+    let f = Frame.new(5, 1)
+    assert f.text(0, 0, "日本語", .{}, 99) == 4
+    assert f.lines()[0] == "日本 "
+    assert width("e\u{301}日") == 3
+    assert pad("日本", 3) == "日 "
+}
+
+test "a box has a border and a title" {
+    let f = Frame.new(10, 3)
+    f.box(0, 0, 10, 3, "AB", true)
+    assert f.lines().view_of() == ["┌─ AB ───┐", "│        │", "└────────┘"]
+    assert f.runs(0)[0].ink.fg == BRAND
+}
+
+test "mix blends like BT-Walk" {
+    assert mix(0xffffff, 0x000000, 16) == 0x292929
+    assert mix(BRAND, PANEL, 100) == BRAND
+}

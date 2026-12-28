@@ -1,0 +1,202 @@
+/// Command line parsing. `_shared/cli-contract.md` is the contract.
+namespace wb.cli
+
+pub const OK: u8 = 0
+pub const ERROR: u8 = 1
+pub const DRIFT: u8 = 2
+pub const FAILED: u8 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Command { Tui, Replay, Diff, Redact, Listen, Help, Version }
+
+@derive(Copy, Eq, Show)
+pub enum Output { Human, Json, Junit }
+
+@derive(Eq, Show)
+pub struct Args {
+    command: Command = .Tui,
+    input: str = "",
+    output: str = "",
+    env: str = "",
+    env_file: str = "",
+    vars: Vec<wb.EnvVar> = [],
+    baseline: str = "",
+    actual: str = "",
+    save: str = "",
+    filter: str = "",
+    format: Output = .Human,
+    fail_on_drift: bool = false,
+    no_timing: bool = false,
+    replay: wb.engine.replay.Config = wb.engine.replay.Config {},
+    timeout_ms: u64 = 30_000,
+    port: u64 = 8787,
+    status: u64 = 200,
+    limit: u64 = 0,
+    diff: wb.codec.diff.Options = wb.codec.diff.Options {},
+    redact: Vec<str> = [],
+}
+
+pub fn help() -> str {
+    r#"wirebench-tui - inspect, replay and diff HTTP, gRPC, JSON-RPC and webhook captures
+
+  wirebench-tui <file> [--env NAME] [--baseline FILE]        open the workbench
+  wirebench-tui replay --input FILE [--env NAME] [--json]    send every request
+  wirebench-tui diff --baseline FILE --actual FILE           compare two saved runs
+  wirebench-tui redact --input FILE --output FILE            write a copy without secrets
+  wirebench-tui listen --output FILE [--port 8787]           record webhooks on 127.0.0.1
+
+Files: .http, .json, .yaml, .har and .jsonl
+
+Environment
+  --env NAME            environment from the file or --env-file (default: the first one)
+  --env-file FILE       more environments, as JSON or YAML
+  --var NAME=VALUE      set one variable (repeatable)
+Replay
+  --filter TEXT         only requests whose id, name or target contains TEXT
+  --concurrency N       requests in flight at once (4)
+  --pace MS             least time between two starts (0)
+  --jitter MS           up to this much more, drawn from --seed (0)
+  --seed N              seed for the jitter (1)
+  --retries N           extra attempts for GET, HEAD, PUT, DELETE and OPTIONS (0)
+  --timeout MS          limit for one request (30000)
+  --save FILE           save the masked responses, for use as a --baseline
+  --no-timing           report every latency as 0, so equal runs give equal output
+Comparison
+  --baseline FILE       compare with a saved run
+  --fail-on-drift       exit 2 when something changed or is missing
+  --ignore PATH         JSON path to skip, such as $.items[*].etag (repeatable)
+  --ignore-header NAME  header to skip (repeatable)
+Output
+  --json, --junit       machine-readable report on standard output
+  --redact NAME|PATH    mask this JSON key or path too (repeatable)
+Listen
+  --port N              port on 127.0.0.1 (8787)
+  --status N            status to answer with (200)
+  --limit N             stop after N requests (0: until Ctrl-C)
+
+Exit status: 0 done, 1 usage or file error, 2 drift with --fail-on-drift, 3 a request got no answer
+"#
+}
+
+fn number(s: str, name: str) -> Result<u64, str> {
+    match (try { std.num.parse_u64(s)? } catch { std.Malformed { .. } => std.u64.MAX, std.Overflow { .. } => std.u64.MAX }) {
+        n if n < std.u64.MAX => .Ok(n),
+        _ => .Err("$name needs a whole number, not \"$s\""),
+    }
+}
+
+pub fn parse(argv: Vec<str>) -> Result<Args, str> {
+    let a = Args {}
+    let i: u64 = 0
+    if argv.is_empty() { a.command = .Help; return .Ok(a) }
+    let first = argv[0].clone()
+    let known = true
+    if first == "replay" { a.command = .Replay }
+    else if first == "diff" { a.command = .Diff }
+    else if first == "redact" { a.command = .Redact }
+    else if first == "listen" { a.command = .Listen }
+    else { known = false }
+    if known { i = 1 }
+    while i < argv.len() {
+        let name = argv[i].clone()
+        i += 1
+        if name == "--help" || name == "-h" { a.command = .Help; return .Ok(a) }
+        if name == "--version" || name == "-V" { a.command = .Version; return .Ok(a) }
+        if name == "--json" { a.format = .Json; continue }
+        if name == "--junit" { a.format = .Junit; continue }
+        if name == "--fail-on-drift" { a.fail_on_drift = true; continue }
+        if name == "--no-timing" { a.no_timing = true; continue }
+        if !name.starts_with("--") {
+            if !a.input.is_empty() { return .Err("unexpected argument \"$name\"") }
+            a.input = name
+            continue
+        }
+        if !is_flag(name) { return .Err("unknown option $name") }
+        if i >= argv.len() { return .Err("$name needs a value") }
+        let v = argv[i].clone()
+        i += 1
+        if name == "--input" { a.input = v }
+        else if name == "--output" { a.output = v }
+        else if name == "--env" { a.env = v }
+        else if name == "--env-file" { a.env_file = v }
+        else if name == "--baseline" { a.baseline = v }
+        else if name == "--actual" { a.actual = v }
+        else if name == "--save" { a.save = v }
+        else if name == "--filter" { a.filter = v }
+        else if name == "--ignore" {
+            if !v.starts_with("$") { return .Err("--ignore needs a JSON path that starts with $$, not \"$v\"") }
+            a.diff.ignore_paths.push(v)
+        }
+        else if name == "--ignore-header" { a.diff.ignore_headers.push(v) }
+        else if name == "--redact" { a.redact.push(v) }
+        else if name == "--var" {
+            let eq = v.find("=") ?? 0
+            if eq == 0 { return .Err("--var needs NAME=VALUE") }
+            a.vars.push(wb.EnvVar { name: v[0..eq].clone(), value: v[eq + 1..v.len()].clone() })
+        } else {
+            let n = number(v, name)?
+            if name == "--concurrency" { if n == 0 || n > 64 { return .Err("--concurrency must be 1 to 64") }; a.replay.concurrency = n }
+            else if name == "--pace" { a.replay.pace_ms = n }
+            else if name == "--jitter" { a.replay.jitter_ms = std.num.min(n, 3_600_000) }
+            else if name == "--seed" { a.replay.seed = n }
+            else if name == "--retries" { a.replay.retries = std.num.min(n, 20) }
+            else if name == "--timeout" { if n == 0 { return .Err("--timeout must be at least 1") }; a.timeout_ms = n }
+            else if name == "--port" { if n > 65535 { return .Err("--port must be 0 to 65535") }; a.port = n }
+            else if name == "--status" { if n < 200 || n > 599 { return .Err("--status must be 200 to 599") }; a.status = n }
+            else { a.limit = n }
+        }
+    }
+    match a.command {
+        .Tui | .Replay => if a.input.is_empty() { return .Err("no input file") },
+        .Diff => if a.baseline.is_empty() || a.actual.is_empty() { return .Err("diff needs --baseline and --actual") },
+        .Redact => if a.input.is_empty() || a.output.is_empty() { return .Err("redact needs --input and --output") },
+        .Listen => if a.output.is_empty() { return .Err("listen needs --output") },
+        _ => {}
+    }
+    .Ok(a)
+}
+
+fn is_flag(name: str) -> bool {
+    for f in ["--input", "--output", "--env", "--env-file", "--var", "--baseline", "--actual", "--save", "--filter", "--ignore",
+        "--ignore-header", "--redact", "--concurrency", "--pace", "--jitter", "--seed", "--retries", "--timeout", "--port", "--status", "--limit"] {
+        if f == name { return true }
+    }
+    false
+}
+
+/// The environment to use: the named one, else the first, with `--var` values on top.
+pub fn pick_env(a: Args, envs: Vec<wb.Environment>) -> Result<wb.Environment, str> {
+    let env = wb.Environment { name: "none" }
+    if !envs.is_empty() { env = envs[0].clone() }
+    if !a.env.is_empty() {
+        let found = false
+        for e in envs { if e.name == a.env { env = e.clone(); found = true } }
+        if !found { return .Err("no environment named \"${a.env}\"") }
+        // Variables written in the file itself stay available under every environment.
+        for e in envs { if e.name == "file" && a.env != "file" { for v in e.vars { if wb.codec.template.lookup(env, v.name).is_none() { env.vars.push(v.clone()) } } } }
+    }
+    for v in a.vars {
+        let done = false
+        for old in mut env.vars { if old.name == v.name { old.value = v.value.clone(); done = true } }
+        if !done { env.vars.push(v.clone()) }
+    }
+    .Ok(env)
+}
+
+pub fn policy(a: Args, env: wb.Environment) -> wb.codec.redact.Policy {
+    let p = wb.codec.redact.Policy.default()
+    for r in a.redact { p.json_paths.push(r.clone()) }
+    p.with_env(env)
+}
+
+/// Whether `e` contains `text` in its id, name or target, ignoring case.
+pub fn matches(e: wb.Envelope, text: str) -> bool {
+    if text.is_empty() { return true }
+    let t = wb.lower(text)
+    wb.lower(e.id).contains(t) || wb.lower(e.label()).contains(t) || wb.lower(e.target).contains(t)
+}
+
+/// `failed` is how many requests got no answer. That outranks drift: without answers the comparison means little.
+pub fn exit_code(a: Args, failed: u64, drift: bool) -> u8 {
+    if failed > 0 { FAILED } else if a.fail_on_drift && drift { DRIFT } else { OK }
+}

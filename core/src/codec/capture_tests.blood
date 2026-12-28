@@ -1,0 +1,79 @@
+namespace wb.codec.capture
+
+const GOOD: str = r#"{"id":"a","timestamp":"t","protocol":"http","target":"http://h/","headers":[["A","é"]],"body":"x\ny","meta":{"seq":"1"}}"#
+
+fn read(text: [u8], step: u64) -> Reader {
+    let r = Reader.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let end = std.num.min(i + step, text.len())
+        r.feed(text[i..end])
+        i = end
+    }
+    r.finish()
+    r
+}
+
+test "a line survives a round trip byte for byte" {
+    let r = read("$GOOD\n", 1000)
+    assert r.problems.is_empty()
+    assert wb.codec.envelope.to_line(r.envelopes[0]) == GOOD
+}
+
+test "bad lines are reported with their place and the rest is kept" {
+    let text = "$GOOD\n{\"id\": oops}\n\n[1]\n$GOOD\n{\"id\":\"cut\",\"tar"
+    let whole = read(text, 100000)
+    assert whole.envelopes.len() == 2
+    assert whole.problems.len() == 3
+    assert whole.problems[0].line == 2
+    assert whole.problems[0].offset >= GOOD.len() + 1 && whole.problems[0].offset < GOOD.len() + 15
+    assert whole.problems[1] == wb.Problem { line: 4, offset: GOOD.len() + 15, message: "not a JSON object" }
+    assert whole.problems[2].line == 6
+    assert whole.problems[2].message.contains("ends inside this line")
+    // Where the chunks are cut must not matter.
+    for step in [1u64, 2, 3, 7, 64] {
+        let r = read(text, step)
+        assert r.problems == whole.problems
+        assert r.envelopes == whole.envelopes
+        assert r.offset == text.len()
+    }
+}
+
+test "invalid utf-8 is a problem, not a crash" {
+    let bytes = std.bytes.of_str("{\"id\":\"")
+    bytes.push(0xff)
+    let r = read(bytes, 3)
+    assert r.problems.len() == 1 && r.problems[0].offset == 7
+}
+
+test "results and envelopes can share a file" {
+    let line = wb.codec.envelope.result_to_line(wb.ReplayResult { envelope_id: "a", status_code: 200, latency_ms: 5, body: "{}" })
+    let r = read("$GOOD\n$line\n", 50)
+    assert r.envelopes.len() == 1
+    assert wb.codec.envelope.result_to_line(r.results[0]) == line
+}
+
+test "sequence gaps are found" {
+    let es = Vec.new<wb.Envelope>()
+    for n in ["1", "2", "5", "", "4"] { es.push(wb.Envelope { id: "x", meta: [wb.Header { name: "seq", value: n.clone() }] }) }
+    assert gaps(es).view_of() == [(2u64, 5u64), (5u64, 4u64)]
+}
+
+test "random damage never traps" (seed: u64) {
+    let x = seed + 1
+    for _ in 0..200 {
+        let bytes = std.bytes.of_str("$GOOD\n$GOOD\n")
+        for _ in 0..4 {
+            x = (x * 48271) % 2147483647
+            let at = x % bytes.len()
+            bytes[at] = (x / 7 % 256).to_u8()
+        }
+        let r = read(bytes, 1 + x % 50)
+        assert r.offset == bytes.len()
+        assert r.envelopes.len() + r.problems.len() >= 1
+        for e in r.envelopes {
+            let m = wb.codec.redact.mask_envelope(e, wb.codec.redact.Policy.default())
+            assert wb.codec.redact.mask_envelope(m, wb.codec.redact.Policy.default()) == m
+        }
+    }
+}

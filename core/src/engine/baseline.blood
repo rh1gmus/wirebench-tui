@@ -1,0 +1,52 @@
+/// Compares a run with a saved one, matching results by envelope id.
+namespace wb.engine.baseline
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    Same, Drift,
+    /// In the baseline but not in the run.
+    Missing,
+    /// In the run but not in the baseline.
+    New,
+}
+
+pub fn Outcome.name(o: Outcome) -> str {
+    match o { .Same => "same", .Drift => "drift", .Missing => "missing", .New => "new" }
+}
+
+pub struct Comparison { id: str, outcome: Outcome, report: wb.DiffReport = wb.DiffReport {} }
+
+/// The last result for `id`: later lines in a snapshot replace earlier ones.
+pub fn find(rs: Vec<wb.ReplayResult>, id: str) -> Option<wb.ReplayResult> {
+    let i = rs.len()
+    while i > 0 { i -= 1; if rs[i].envelope_id == id { return .Some(rs[i].clone()) } }
+    .None
+}
+
+/// In the run's order, then whatever only the baseline has. `limited` leaves those out, for a filtered run.
+pub fn compare_all(base: Vec<wb.ReplayResult>, run: Vec<wb.ReplayResult>, o: wb.codec.diff.Options, p: wb.codec.redact.Policy, limited: bool) -> Vec<Comparison> {
+    let out = Vec.new<Comparison>()
+    let index = Map.new<str, u64>()
+    for i in 0..base.len() { index.insert(base[i].envelope_id.clone(), i) }
+    let seen = Set.new<str>()
+    for r in run {
+        seen.insert(r.envelope_id.clone())
+        match index.lookup(r.envelope_id) {
+            .None => out.push(Comparison { id: r.envelope_id.clone(), outcome: .New }),
+            .Some(i) => {
+                let report = wb.codec.diff.compare(base[i], r, o, p)
+                out.push(Comparison { id: r.envelope_id.clone(), outcome: if report.matched { .Same } else { .Drift }, report })
+            }
+        }
+    }
+    if !limited {
+        for b in base { if seen.insert(b.envelope_id.clone()) { out.push(Comparison { id: b.envelope_id.clone(), outcome: .Missing }) } }
+    }
+    out
+}
+
+/// A new request is not drift: a baseline cannot know it. A missing or changed one is.
+pub fn has_drift(cs: Vec<Comparison>) -> bool {
+    for c in cs { if c.outcome == .Drift || c.outcome == .Missing { return true } }
+    false
+}

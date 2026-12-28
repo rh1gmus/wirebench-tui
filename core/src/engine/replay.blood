@@ -1,0 +1,132 @@
+/// The replay queue as a state machine. It never reads a clock: every call is told the time in milliseconds,
+/// so the same calls always give the same schedule.
+namespace wb.engine.replay
+
+@derive(Copy, Eq, Show)
+pub struct Config {
+    concurrency: u64 = 4,
+    /// Extra attempts after a connection failure or a 429, 502, 503 or 504, for requests that are safe to repeat.
+    retries: u64 = 0,
+    backoff_ms: u64 = 200,
+    /// Least time between two starts, plus up to `jitter_ms` more, drawn from `seed`.
+    pace_ms: u64 = 0,
+    jitter_ms: u64 = 0,
+    seed: u64 = 1,
+}
+
+const MAX_BACKOFF_MS: u64 = 30_000
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Waiting { ready_at: u64 }, Running, Done, Cancelled }
+
+struct Item { phase: Phase = .Waiting { ready_at: 0 }, attempts: u64 = 0, repeatable: bool = false }
+
+pub struct Replay {
+    config: Config,
+    priv items: Vec<Item>,
+    /// One slot per item, filled when it is done.
+    results: Vec<Option<wb.ReplayResult>>,
+    priv next_start: u64 = 0,
+    priv rng: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    /// Send item `item` now.
+    Start { item: u64 },
+    /// Nothing may start before `until`.
+    Wait { until: u64 },
+    /// Every free slot is in use: wait for a result.
+    Blocked,
+    Finished,
+}
+
+/// Whether sending it twice does what sending it once does.
+pub fn is_repeatable(e: wb.Envelope) -> bool {
+    if e.protocol != .Http { return false }
+    let m = e.method()
+    m == "GET" || m == "HEAD" || m == "PUT" || m == "DELETE" || m == "OPTIONS"
+}
+
+pub fn Replay.new(config: Config, es: Vec<wb.Envelope>) -> Replay {
+    let items = Vec.new<Item>()
+    let results = Vec.new<Option<wb.ReplayResult>>()
+    for e in es { items.push(Item { repeatable: is_repeatable(e) }); results.push(.None) }
+    let c = config
+    c.concurrency = std.num.max(c.concurrency, 1)
+    Replay { config: c, items, results, rng: config.seed % 2147483646 + 1 }
+}
+
+fn Replay.jitter(mut r: Replay) -> u64 {
+    if r.config.jitter_ms == 0 { return 0 }
+    r.rng = r.rng * 48271 % 2147483647
+    r.rng % (r.config.jitter_ms + 1)
+}
+
+pub fn Replay.running(r: Replay) -> u64 {
+    let n: u64 = 0
+    for i in r.items { if i.phase == .Running { n += 1 } }
+    n
+}
+
+pub fn Replay.done(r: Replay) -> u64 {
+    let n: u64 = 0
+    for i in r.items { if i.phase == .Done || i.phase == .Cancelled { n += 1 } }
+    n
+}
+
+pub fn Replay.len(r: Replay) -> u64 { r.items.len() }
+
+/// What to do at `now`. Call it again after each `Start` until it says something else.
+pub fn Replay.next(mut r: Replay, now: u64) -> Step {
+    let first: Option<u64> = .None
+    let soonest: u64 = std.u64.MAX
+    for i in 0..r.items.len() {
+        if r.items[i].phase is .Waiting { ready_at } {
+            if ready_at <= now && first.is_none() { first = .Some(i) }
+            soonest = std.num.min(soonest, ready_at)
+        }
+    }
+    let running = r.running()
+    if soonest == std.u64.MAX { return if running > 0 { .Blocked } else { .Finished } }
+    if running >= r.config.concurrency { return .Blocked }
+    if now < r.next_start { return .Wait { until: std.num.max(r.next_start, soonest) } }
+    let item = first ?? return .Wait { until: soonest }
+    r.items[item].phase = .Running
+    r.items[item].attempts += 1
+    if r.config.pace_ms > 0 || r.config.jitter_ms > 0 { r.next_start = now + r.config.pace_ms + r.jitter() }
+    .Start { item }
+}
+
+pub fn should_retry(res: wb.ReplayResult) -> bool {
+    if !res.error.is_empty() { return res.status_code == 0 }
+    let s = res.status_code
+    s == 429 || s == 502 || s == 503 || s == 504
+}
+
+/// Records a result, or puts the item back in the queue when it may be tried again.
+pub fn Replay.finish(mut r: Replay, item: u64, res: wb.ReplayResult, now: u64) {
+    // A late answer to a cancelled item changes nothing.
+    if r.items[item].phase != .Running { return }
+    let tried = r.items[item].attempts
+    if r.items[item].repeatable && tried <= r.config.retries && should_retry(res) {
+        let wait = r.config.backoff_ms
+        for _ in 1..tried { wait = std.num.min(wait * 2, MAX_BACKOFF_MS) }
+        r.items[item].phase = .Waiting { ready_at: now + std.num.min(wait, MAX_BACKOFF_MS) + r.jitter() }
+        return
+    }
+    r.items[item].phase = .Done
+    r.results[item] = .Some(res.clone())
+}
+
+/// Ends an item that was never sent. Trying it again would not help, so retries do not apply.
+pub fn Replay.refuse(mut r: Replay, item: u64, res: wb.ReplayResult) {
+    r.items[item].phase = .Done
+    r.results[item] = .Some(res.clone())
+}
+
+pub fn Replay.cancel(mut r: Replay) {
+    for i in mut r.items { if !(i.phase is .Done) { i.phase = .Cancelled } }
+}
+
+pub fn Replay.attempts(r: Replay, item: u64) -> u64 { r.items[item].attempts }

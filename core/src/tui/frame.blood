@@ -1,0 +1,162 @@
+/// The cell grid and palette, ported from BT-Walk's `internal/tui/frame.go`. Pure: the same calls give the same frame.
+namespace wb.tui.frame
+
+// RS Blackice colour tokens. `_shared/design-system.md` says what each one is for.
+pub const BG: u32 = 0x06040a
+pub const PANEL: u32 = 0x0e0a17
+pub const LINE: u32 = 0x2b1d45
+pub const BRAND: u32 = 0xa53cff
+pub const GO: u32 = 0x4dff91
+pub const WARN: u32 = 0xffb84d
+pub const BAD: u32 = 0xff5c7a
+pub const MUTE: u32 = 0x8f80b0
+pub const INK: u32 = 0xe4dcf5
+pub const BRIGHT: u32 = 0xf3ecff
+pub const LINK: u32 = 0xc98bff
+
+/// `t` percent of `hex` over `toward`.
+pub fn mix(hex: u32, toward: u32, t: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let a = (hex >> shift) & 255
+        let b = (toward >> shift) & 255
+        out = out | (((a * t + b * (100 - t) + 50) / 100) << shift)
+    }
+    out
+}
+
+@derive(Copy, Eq)
+struct Cell { ch: u32 = 32, fg: u32 = INK, bg: u32 = BG, bold: bool = false }
+
+@derive(Copy, Eq)
+pub struct Ink { fg: u32 = INK, bg: u32 = BG, bold: bool = false }
+
+pub struct Frame { w: u64, h: u64, priv cells: Vec<Cell> }
+
+/// Neighbouring cells of one style.
+pub struct Run { text: str, ink: Ink }
+
+pub fn Frame.new(w: u64, h: u64) -> Frame { Frame { w, h, cells: Vec.filled<Cell>(w * h, Cell {}) } }
+
+/// Terminal columns for a character: 0 for combining marks and joiners, 2 for East Asian wide characters and emoji.
+pub fn char_width(c: u32) -> u64 {
+    if c < 0x300 { return 1 }
+    if c <= 0x36f || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f)
+        || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0xfe20 && c <= 0xfe2f) || c == 0xfeff { return 0 }
+    if (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0x303e) || (c >= 0x3041 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3)
+        || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6)
+        || (c >= 0x1f300 && c <= 0x1f64f) || (c >= 0x1f680 && c <= 0x1f6ff) || (c >= 0x1f900 && c <= 0x1f9ff) || (c >= 0x20000 && c <= 0x3fffd) { return 2 }
+    1
+}
+
+/// Appends a character, or a space for a number that is not one.
+pub fn push(mut s: str, c: u32) { std.text.push_char(mut s, std.text.Char.check(c) ?? std.text.Char(32u32)) }
+
+pub fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += char_width(c) }
+    n
+}
+
+/// Writes `s` from (x, y), clipped to `max_w` columns and the frame. Returns the columns used.
+/// Control characters become spaces: text from a file must not reach the terminal as a command.
+pub fn Frame.text(mut f: Frame, x: u64, y: u64, s: str, ink: Ink, max_w: u64) -> u64 {
+    let n: u64 = 0
+    if y >= f.h { return 0 }
+    for c in s.chars() {
+        let ch: u32 = if c < 32 || (c >= 0x7f && c < 0xa0) { 32 } else { c }
+        let cw = char_width(ch)
+        if cw == 0 { continue }
+        if n + cw > max_w || x + n + cw > f.w { break }
+        let at = y * f.w + x + n
+        f.cells[at] = Cell { ch, fg: ink.fg, bg: ink.bg, bold: ink.bold }
+        // The second half of a wide character holds nothing of its own.
+        if cw == 2 { f.cells[at + 1] = Cell { ch: 0, fg: ink.fg, bg: ink.bg, bold: ink.bold } }
+        n += cw
+    }
+    n
+}
+
+/// `text` for when the width used does not matter.
+pub fn Frame.put(mut f: Frame, x: u64, y: u64, s: str, ink: Ink, max_w: u64) { let _ = f.text(x, y, s, ink, max_w) }
+
+pub fn Frame.fill(mut f: Frame, x: u64, y: u64, w: u64, h: u64, bg: u32) {
+    for j in y..std.num.min(y + h, f.h) {
+        for i in x..std.num.min(x + w, f.w) { f.cells[j * f.w + i] = Cell { bg } }
+    }
+}
+
+pub fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+/// A panel with a title in its top border. The focused one has a brand-coloured border.
+pub fn Frame.box(mut f: Frame, x: u64, y: u64, w: u64, h: u64, title: str, focused: bool) {
+    if w < 2 || h < 2 { return }
+    f.fill(x, y, w, h, PANEL)
+    let s = Ink { fg: if focused { BRAND } else { LINE }, bg: PANEL }
+    let bar = repeat("─", w - 2)
+    f.text(x, y, "┌$bar┐", s, w)
+    f.text(x, y + h - 1, "└$bar┘", s, w)
+    for j in y + 1..y + h - 1 {
+        f.text(x, j, "│", s, 1)
+        f.text(x + w - 1, j, "│", s, 1)
+    }
+    if !title.is_empty() && w > 4 { let _ = f.text(x + 2, y, " $title ", .{ fg: BRIGHT, bg: PANEL, bold: true }, w - 4) }
+}
+
+/// A label on a tint of its own colour.
+pub fn Frame.pill(mut f: Frame, x: u64, y: u64, label: str, fg: u32, under: u32) -> u64 {
+    f.text(x, y, " $label ", .{ fg, bg: mix(fg, under, 16), bold: fg != MUTE }, f.w)
+}
+
+pub fn Frame.lines(f: Frame) -> Vec<str> {
+    let out = Vec.new<str>()
+    for y in 0..f.h {
+        let s = ""
+        for r in f.runs(y) { s.push(r.text) }
+        out.push(s)
+    }
+    out
+}
+
+pub fn Frame.runs(f: Frame, y: u64) -> Vec<Run> {
+    let out = Vec.new<Run>()
+    let text = ""
+    let last = Ink {}
+    for x in 0..f.w {
+        let c = f.cells[y * f.w + x]
+        let ink = Ink { fg: c.fg, bg: c.bg, bold: c.bold }
+        if x > 0 && ink != last {
+            out.push(Run { text: text.clone(), ink: last })
+            text = ""
+        }
+        last = ink
+        if c.ch != 0 { push(mut text, c.ch) }
+    }
+    if f.w > 0 { out.push(Run { text, ink: last }) }
+    out
+}
+
+/// `s` cut or padded to exactly `w` columns.
+pub fn pad(s: str, w: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        let cw = char_width(c)
+        if n + cw > w { break }
+        push(mut out, c)
+        n += cw
+    }
+    while n < w { out.push(" "); n += 1 }
+    out
+}
+
+/// `s` cut to `w` columns, ending in `…` when something was lost.
+pub fn clip(s: str, w: u64) -> str {
+    if width(s) <= w { return s.clone() }
+    if w == 0 { return "" }
+    "${pad(s, w - 1).trim_end()}…"
+}

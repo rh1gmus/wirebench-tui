@@ -1,0 +1,34 @@
+namespace wb.cli
+
+fn args(line: str) -> Vec<str> { line.split(" ") }
+
+test "the documented command lines parse" {
+    assert parse(args("cap.jsonl")) is .Ok(a) && a.command == .Tui && a.input == "cap.jsonl"
+    assert parse(args("replay --input c.http --env dev --json --concurrency 2")) is .Ok(b) && b.format == .Json && b.replay.concurrency == 2 && b.env == "dev"
+    assert parse(args("diff --baseline a --actual b --fail-on-drift")) is .Ok(c) && c.fail_on_drift
+    assert parse(args("redact --input a --output b")) is .Ok(d) && d.command == .Redact
+}
+
+test "bad command lines say what is wrong" {
+    for bad in ["replay", "diff --baseline a", "x --nope 1", "x --pace", "x --pace ten", "x y", "x --port 70000", "x --var A", "x --ignore a.b", "x --concurrency 0", "redact --input a", "listen"] {
+        assert parse(args(bad)).is_err()
+    }
+}
+
+test "environments are picked by name and overridden by --var" {
+    let envs: Vec<wb.Environment> = [
+        wb.Environment { name: "file", vars: [wb.EnvVar { name: "A", value: "1" }, wb.EnvVar { name: "B", value: "2" }] },
+        wb.Environment { name: "dev", vars: [wb.EnvVar { name: "A", value: "dev" }] },
+    ]
+    let .Ok(a) = parse(args("x --env dev --var C=3")) else { fail std.NotFound {} }
+    let .Ok(e) = pick_env(a, envs) else { fail std.NotFound {} }
+    assert wb.codec.template.interpolate("{{A}}{{B}}{{C}}", e)? == "dev23"
+    let .Ok(n) = parse(args("x --env nope")) else { fail std.NotFound {} }
+    assert pick_env(n, envs).is_err()
+}
+
+test "exit codes" {
+    let a = Args { fail_on_drift: true }
+    assert exit_code(a, 0, false) == OK && exit_code(a, 0, true) == DRIFT && exit_code(a, 1, true) == FAILED
+    assert exit_code(Args {}, 0, true) == OK
+}

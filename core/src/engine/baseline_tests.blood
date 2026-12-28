@@ -1,0 +1,17 @@
+namespace wb.engine.baseline
+
+fn r(id: str, status: u64) -> wb.ReplayResult { wb.ReplayResult { envelope_id: id.clone(), status_code: status } }
+
+test "same, changed, new and missing results are told apart" {
+    let cs = compare_all([r("a", 200), r("b", 200), r("c", 200)], [r("a", 200), r("b", 500), r("d", 200)], .{}, wb.codec.redact.Policy.default(), false)
+    let text = ""
+    for c in cs { text.push("${c.id}:${c.outcome.name()} ") }
+    assert text == "a:same b:drift d:new c:missing "
+    assert has_drift(cs)
+}
+
+test "a filtered run does not miss what it left out, and new is not drift" {
+    let cs = compare_all([r("a", 200), r("b", 200)], [r("a", 200), r("z", 200)], .{}, wb.codec.redact.Policy.default(), true)
+    assert cs.len() == 2
+    assert !has_drift(cs)
+}

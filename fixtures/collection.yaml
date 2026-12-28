@@ -1,0 +1,19 @@
+# The same API as api.http, with two environments. "broken" points at a closed port.
+requests:
+  - name: list
+    url: "{{BASE_URL}}/users"
+    headers:
+      Authorization: Bearer {{API_TOKEN}}
+  - name: create
+    method: POST
+    url: "{{BASE_URL}}/users"
+    body: {name: Ada, password: fixture-hunter2}
+  - name: undefined
+    url: "{{BASE_URL}}/{{NOT_SET}}"
+environments:
+  local:
+    BASE_URL: http://127.0.0.1:8099
+    API_TOKEN: tok-fixture-123456
+  broken:
+    BASE_URL: http://127.0.0.1:9
+    API_TOKEN: tok-fixture-654321

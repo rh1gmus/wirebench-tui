@@ -1,0 +1,123 @@
+/// JSON helpers over `std.json.Value`: bounded parsing, canonical text and typed lookups.
+namespace wb.codec.json
+
+/// Deeper than any real payload, shallow enough that recursion stays safe.
+pub const MAX_DEPTH: u64 = 200
+
+@derive(Copy, Eq, Show)
+pub struct BadJson { at: u64 }
+
+pub fn parse(text: str) -> std.json.Value fails { BadJson } {
+    try { std.json.decode_value_bytes(text, MAX_DEPTH)? } catch { std.json.Bad { at, .. } => fail BadJson { at } }
+}
+
+/// The body as JSON, or `.None` when it is not a JSON object or array. A bare `12` or `"ok"` is treated as text.
+pub fn parse_body(text: str) -> Option<std.json.Value> {
+    let t = text.trim()
+    if !(t.starts_with("{") || t.starts_with("[")) { return .None }
+    try { Option.Some(parse(text)?) } catch { BadJson { .. } => Option.None }
+}
+
+pub fn quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, .{})
+    out.to_str() ?? "\"\""
+}
+
+fn indent(mut out: str, depth: u64) {
+    out.push("\n")
+    for _ in 0..depth { out.push("  ") }
+}
+
+fn key_order(keys: buf<str>, sorted: bool) -> Vec<u64> {
+    let order = Vec.new<u64>()
+    for i in 0..keys.len() { order.push(i) }
+    if sorted {
+        // Ties keep their written order, so duplicate keys stay deterministic.
+        order.sort_by({ (a: u64, b: u64) -> Ordering => match keys[a].cmp(keys[b]) { .Equal => a.cmp(b), o => o } })
+    }
+    order
+}
+
+fn write(v: std.json.Value, mut out: str, sorted: bool, pretty: bool, depth: u64) {
+    match v {
+        .Null => out.push("null"),
+        .Bool { value } => out.push(if value { "true" } else { "false" }),
+        .Number { value } => out.push(value.text),
+        .Str { value } => out.push(quote(value)),
+        .List { items } => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                if pretty { indent(mut out, depth + 1) }
+                write(items[i], mut out, sorted, pretty, depth + 1)
+            }
+            if pretty && items.len() > 0 { indent(mut out, depth) }
+            out.push("]")
+        }
+        .Object { keys, values } => {
+            out.push("{")
+            let n: u64 = 0
+            for i in key_order(keys, sorted) {
+                if n > 0 { out.push(",") }
+                n += 1
+                if pretty { indent(mut out, depth + 1) }
+                out.push(quote(keys[i]))
+                out.push(if pretty { ": " } else { ":" })
+                write(values[i], mut out, sorted, pretty, depth + 1)
+            }
+            if pretty && keys.len() > 0 { indent(mut out, depth) }
+            out.push("}")
+        }
+    }
+}
+
+/// Compact text in the order written.
+pub fn compact(v: std.json.Value) -> str { let out = ""; write(v, mut out, false, false, 0); out }
+
+/// Compact text with every object's keys sorted: equal documents give equal text.
+pub fn canonical(v: std.json.Value) -> str { let out = ""; write(v, mut out, true, false, 0); out }
+
+pub fn pretty(v: std.json.Value) -> str { let out = ""; write(v, mut out, false, true, 0); out }
+
+/// The last value under `key`, which is what most parsers keep when a key repeats.
+pub fn member(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is .Object { keys, values } {
+        let i = keys.len()
+        while i > 0 {
+            i -= 1
+            if keys[i] == key { return .Some(values[i].clone()) }
+        }
+    }
+    .None
+}
+
+/// A scalar as text: strings as they are, numbers and booleans as written. Empty for anything else.
+pub fn text_of(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .Bool { value } => if value { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+pub fn text_member(v: std.json.Value, key: str) -> str {
+    match member(v, key) { .Some(m) => text_of(m), .None => "" }
+}
+
+pub fn u64_member(v: std.json.Value, key: str) -> u64 {
+    std.num.parse_u64(text_member(v, key)) ?? 0
+}
+
+pub fn str_value(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+/// Whether two numbers are the same, so `1`, `1.0` and `1e0` do not count as a change.
+/// Past 15 digits a float cannot tell neighbours apart, so then only equal text is equal.
+pub fn same_number(a: str, b: str) -> bool {
+    if a == b { return true }
+    if a.len() > 15 || b.len() > 15 { return false }
+    let x = std.num.parse_f64(a) ?? return false
+    let y = std.num.parse_f64(b) ?? return false
+    x == y
+}

@@ -1,0 +1,189 @@
+/// The terminal side: turns key events into `wb.tui.state.Key`, draws frames, and runs the effects the state asks for.
+namespace wirebench.tui.host
+
+/// What the replay worker reports. `run` tells a late answer of a cancelled run from a wanted one.
+pub enum Msg {
+    Started { run: u64, item: u64 },
+    Answered { run: u64, item: u64, result: wb.ReplayResult },
+}
+
+struct Job { run: u64, items: Vec<u64>, es: Vec<wb.Envelope>, env: wb.Environment }
+
+struct Host { st: wb.tui.state.State, run: u64 = 0 }
+
+fn load(a: Shared<Atomic<u64>>) -> u64 { Shared.with<Atomic<u64>, u64>(a, { x => x.load(.Acquire) }) }
+fn store(a: Shared<Atomic<u64>>, n: u64) { Shared.with<Atomic<u64>, ()>(a, { x => x.store(n, .Release) }) }
+
+pub fn key_of(ev: terminal.Event) -> wb.tui.state.Key {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if (mods & terminal.MOD_CTRL) != 0 {
+                if code == 'c' || code == 3u32 { return .CtrlC }
+                if code == 'n' || code == 14u32 { return .CtrlN }
+                if code == 'u' || code == 21u32 { return .CtrlU }
+                return .None
+            }
+            if code == 3u32 { return .CtrlC }
+            if code == 14u32 { return .CtrlN }
+            if code == 21u32 { return .CtrlU }
+            if code == terminal.KEY_UP { return .Up }
+            if code == terminal.KEY_DOWN { return .Down }
+            if code == terminal.KEY_LEFT { return .Left }
+            if code == terminal.KEY_RIGHT { return .Right }
+            if code == terminal.KEY_PAGE_UP { return .PageUp }
+            if code == terminal.KEY_PAGE_DOWN { return .PageDown }
+            if code == terminal.KEY_HOME { return .Home }
+            if code == terminal.KEY_END { return .End }
+            if code == terminal.KEY_ENTER { return .Enter }
+            if code == terminal.KEY_ESCAPE { return .Escape }
+            if code == terminal.KEY_TAB { return if (mods & terminal.MOD_SHIFT) != 0 { .BackTab } else { .Tab } }
+            if code == terminal.KEY_BACKSPACE { return .Backspace }
+            if code == terminal.KEY_DELETE { return .Delete }
+            if (mods & terminal.MOD_ALT) != 0 { return .None }
+            if code >= 32 && std.text.Char.check(code).is_some() { .Char(code) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+fn draw(h: Host, mut v: tui.View<Msg>) {
+    let f = wb.tui.render.render(h.st, v.width().to_u64(), v.height().to_u64())
+    v.col(width: .Fill, height: .Fill, gap: 0, background: tui.Color.hex(wb.tui.frame.BG)) { v =>
+        for y in 0..f.h {
+            v.rich(width: .Fill) { v =>
+                for r in f.runs(y) { v.span(r.text, foreground: tui.Color.hex(r.ink.fg), background: tui.Color.hex(r.ink.bg), bold: r.ink.bold) }
+            }
+        }
+    }
+}
+
+fn on_msg(mut h: Host, m: Msg) -> tui.Action {
+    match m {
+        .Started { run, item } => { if run != h.run || !h.st.busy() { return .None }; h.st.started(item) }
+        .Answered { run, item, result } => { if run != h.run || !h.st.busy() { return .None }; h.st.deliver(item, result) }
+    }
+    .Redraw
+}
+
+fn write_out(mut st: wb.tui.state.State, path: str, text: str, n: u64, what: str) needs { std.sys.Fs } {
+    try {
+        wirebench.io.files.write_atomic(path, text)?
+        st.say("wrote $n $what to $path, secrets masked", false)
+    } catch { e => st.say("not written: ${wirebench.io.files.why(e)}", true) }
+}
+
+/// Carries out what a key asked for. Returns true to quit.
+fn perform(mut h: Host, jobs: std.sync.Channel<Job>, cancelled: Shared<Atomic<u64>>) -> bool needs { std.sys.Fs } {
+    let effects = h.st.effects.clone()
+    h.st.effects.clear()
+    for e in effects {
+        match e {
+            .Quit => return true,
+            .Cancel => { store(cancelled, h.run); h.st.cancelled() }
+            .Save { path } => {
+                let rs = h.st.snapshot()
+                write_out(mut h.st, path, wirebench.io.files.results_text(rs), rs.len(), "results")
+            }
+            .Export { path } => {
+                let es = h.st.sanitized()
+                write_out(mut h.st, path, wirebench.io.files.envelopes_text(es), es.len(), "requests")
+            }
+            .Replay { items } => {
+                h.run += 1
+                let es = Vec.new<wb.Envelope>()
+                for i in items { es.push(h.st.envelopes[i].clone()) }
+                let _ = jobs.try_send(Job { run: h.run, items: items.clone(), es, env: h.st.current_env() })
+            }
+        }
+    }
+    false
+}
+
+/// Cancels the scope it was forked in once the user cancels `run`.
+fn watch_cancel(cancelled: Shared<Atomic<u64>>, run: u64, stop: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    while !stop.is_cancelled() && load(cancelled) < run { if (try std.tasks.sleep(std.time.millis(25))) is .Err(_) { return } }
+    stop.cancel()
+}
+
+/// Passes progress on to the screen.
+layer ToInbox(job: Job, inbox: std.sync.Channel<Msg>, waker: terminal.Waker): wirebench.io.run.Progress needs { terminal.TermWakeSys } {
+    fn started(item: u64) {
+        let _ = inbox.send(Msg.Started { run: job.run, item: job.items[item] })
+        let _ = waker.wake()
+    }
+    fn answered(item: u64, result: wb.ReplayResult) {
+        let _ = inbox.send(Msg.Answered { run: job.run, item: job.items[item], result: result.clone() })
+        let _ = waker.wake()
+    }
+}
+
+/// One job, in a scope of its own so that cancelling it stops nothing else.
+fn run_job(job: Job, inbox: std.sync.Channel<Msg>, waker: terminal.Waker, cancelled: Shared<Atomic<u64>>, config: wb.engine.replay.Config, timeout_ms: u64)
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    if load(cancelled) >= job.run { return }
+    scope {
+        let stop = std.tasks.scope_token()
+        let watch = fork { watch_cancel(cancelled, job.run, stop) }
+        provide { ToInbox(job, inbox, waker) } { let _ = wirebench.io.run.replay(job.es, job.env, config, timeout_ms) }
+        // Cancelling the scope is also how the watcher learns that the job is over.
+        stop.cancel()
+        watch.join_ok()
+    }
+}
+
+/// Runs jobs one after another until the channel closes.
+fn work(jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker, cancelled: Shared<Atomic<u64>>, config: wb.engine.replay.Config, timeout_ms: u64)
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, terminal.TermWakeSys }
+{
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        run_job(job, inbox, waker, cancelled, config, timeout_ms)
+    }
+}
+
+pub fn launch(st: wb.tui.state.State, config: wb.engine.replay.Config, timeout_ms: u64) -> u8
+    needs {
+        http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.sys.Fs, std.sys.Env,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
+    }
+{
+    let host = Host { st: st.clone() }
+    let run_config = tui.RunConfig { title: "wirebench-tui", mouse: false }
+    let rt = tui.Runtime.new<Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), run_config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(64u64)
+    defer std.sync.Channel.release(move inbox)
+    let jobs = std.sync.Channel.unbounded<Job>()
+    defer std.sync.Channel.release(move jobs)
+    let cancelled = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move cancelled)
+    let waker = wake.waker()
+    let status = scope {
+        let worker = fork { work(jobs, inbox, waker, cancelled, config, timeout_ms) }
+        let s = tui.run(
+            mut rt, mut host, run_config, wake, inbox,
+            { mut h, mut v => draw(h, mut v) },
+            { mut h, move m => on_msg(mut h, m) },
+            { mut h, ev, raw =>
+                match ev {
+                    .Paste { span } => { h.st.paste(std.text.from_utf8_slice(raw[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]) ?? "") }
+                    _ => {
+                        let k = key_of(ev)
+                        if k == .None { return .None }
+                        h.st.key(k)
+                    }
+                }
+                if perform(mut h, jobs, cancelled) { .Quit } else { .Redraw }
+            },
+        )
+        store(cancelled, std.u64.MAX)
+        jobs.close()
+        inbox.close()
+        worker.join_ok()
+        s
+    }
+    if status == 0i32 { 0u8 } else { 1u8 }
+}

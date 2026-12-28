@@ -1,0 +1,32 @@
+namespace wb.codec.json
+
+test "canonical text sorts keys at every level" {
+    let a = canonical(parse(r#"{"b":1,"a":{"d":[1,{"z":0,"y":1}],"c":"é\n"}}"#)?)
+    let b = canonical(parse(r#" {"a":{"c":"é\n","d":[1,{"y":1,"z":0}]},"b":1} "#)?)
+    assert a == b
+    assert a == r#"{"a":{"c":"é\n","d":[1,{"y":1,"z":0}]},"b":1}"#
+}
+
+test "canonical text is a fixed point" {
+    let once = canonical(parse(r#"{"b":[{"x":1.50}],"a":null}"#)?)
+    assert canonical(parse(once)?) == once
+}
+
+test "pretty text parses back to the same value" {
+    let v = parse(r#"{"b":[1,2,{}],"a":{"k":[]}}"#)?
+    assert canonical(parse(pretty(v))?) == canonical(v)
+}
+
+test "malformed and too deep input fails instead of crashing" {
+    for bad in ["", "{", "[1,", "{\"a\":}", "nul", "\"\\u12\"", "{\"a\":1}}"] { assert (try parse(bad)).is_err() }
+    let deep = ""
+    for _ in 0..100000 { deep.push("[") }
+    assert (try parse(deep)).is_err()
+}
+
+test "numbers compare by value while that is exact" {
+    assert same_number("1", "1.0")
+    assert same_number("100", "1e2")
+    assert !same_number("1", "2")
+    assert !same_number("9007199254740993", "9007199254740992")
+}

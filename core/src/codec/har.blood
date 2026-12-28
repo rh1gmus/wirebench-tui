@@ -1,0 +1,46 @@
+/// HAR 1.2 import. The recorded response is kept in `meta`, so a first replay has something to be compared with.
+namespace wb.codec.har
+
+pub fn from_log(log: std.json.Value) -> wb.codec.collection.Workbook {
+    let b = wb.codec.collection.Workbook {}
+    if wb.codec.json.member(log, "entries") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            match entry(items[i], i) {
+                .Some(e) => b.envelopes.push(e),
+                .None => b.problems.push(wb.Problem { line: 0, offset: 0, message: "HAR entry ${i + 1} has no request url" }),
+            }
+        }
+    } else { b.problems.push(wb.Problem { line: 0, offset: 0, message: "the HAR log has no \"entries\" list" }) }
+    b
+}
+
+fn headers(v: std.json.Value) -> Vec<wb.Header> {
+    let out = Vec.new<wb.Header>()
+    for h in (match wb.codec.json.member(v, "headers") { .Some(x) => wb.codec.envelope.headers_from(x), .None => [] }) {
+        // HTTP/2 pseudo-headers restate the method and URL and cannot be sent as headers.
+        if !h.name.starts_with(":") { out.push(h.clone()) }
+    }
+    out
+}
+
+fn entry(v: std.json.Value, i: u64) -> Option<wb.Envelope> {
+    let req = wb.codec.json.member(v, "request")?
+    let url = wb.codec.json.text_member(req, "url")
+    if url.is_empty() { return .None }
+    let e = wb.Envelope { id: "har-${i + 1}", timestamp: wb.codec.json.text_member(v, "startedDateTime"), target: url, headers: headers(req) }
+    wb.set_header(mut e.meta, "method", wb.codec.json.text_member(req, "method"))
+    if wb.codec.json.member(req, "postData") is .Some(p) { e.body = wb.codec.json.text_member(p, "text") }
+    if wb.codec.json.parse_body(e.body) is .Some(j) {
+        if !wb.codec.json.text_member(j, "jsonrpc").is_empty() { e.protocol = .JsonRpc }
+    }
+    if wb.codec.json.member(v, "response") is .Some(r) {
+        wb.set_header(mut e.meta, "response.status", wb.codec.json.text_member(r, "status"))
+        if wb.codec.json.member(r, "content") is .Some(c) {
+            if wb.codec.json.text_member(c, "encoding") != "base64" {
+                wb.set_header(mut e.meta, "response.body", wb.codec.json.text_member(c, "text"))
+            }
+        }
+        for h in headers(r) { e.meta.push(wb.Header { name: "response.header.${h.name}", value: h.value.clone() }) }
+    }
+    .Some(e)
+}

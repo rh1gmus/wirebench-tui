@@ -1,0 +1,198 @@
+/// Sends one resolved envelope and returns what came back. Failures become `ReplayResult.error`, never a trap.
+namespace wirebench.io.net
+
+const MAX_H2_BODY: u64 = 16 * 1024 * 1024
+
+/// A stream that never ends must not fill the memory.
+const MAX_GRPC_REPLY: u64 = 64 * 1024 * 1024
+
+fn failed(e: wb.Envelope, message: str) -> wb.ReplayResult { wb.ReplayResult { envelope_id: e.id.clone(), error: message.clone() } }
+
+/// The client writes these itself. A captured `Accept-Encoding` would bring back a body this tool cannot unpack.
+fn is_managed(name: str) -> bool {
+    let n = wb.lower(name)
+    n == "content-length" || n == "transfer-encoding" || n == "connection" || n == "accept-encoding" || n == "host" || n == "expect"
+}
+
+fn encode(b: [u8]) -> str {
+    let out = Vec.filled<u8>(std.enc.base64_encoded_len(b.len(), .Standard), 0u8)
+    let n = std.enc.base64_encode_into(b, .Standard, mut out)
+    std.text.from_utf8_slice(out[0..n]) ?? ""
+}
+
+/// Text as it is; anything else as `base64:...`, so that a snapshot stays valid JSON.
+pub fn body_text(b: [u8]) -> str {
+    match (try std.text.from_utf8_slice(b)) { .Ok(s) => s, .Err(_) => "base64:${encode(b)}" }
+}
+
+fn method_of(s: str) -> Option<http.Method> {
+    if s == "GET" { return .Some(.Get) }
+    if s == "POST" { return .Some(.Post) }
+    if s == "PUT" { return .Some(.Put) }
+    if s == "PATCH" { return .Some(.Patch) }
+    if s == "DELETE" { return .Some(.Delete) }
+    if s == "HEAD" { return .Some(.Head) }
+    if s == "OPTIONS" { return .Some(.Options) }
+    if s == "TRACE" { return .Some(.Trace) }
+    if s == "QUERY" { return .Some(.Query) }
+    .None
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+pub fn send(e: wb.Envelope, timeout_ms: u64) -> wb.ReplayResult
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let start = now_ms()
+    let r = if e.protocol == .Grpc { send_grpc(e, timeout_ms) } else if e.meta_value("http_version") == "2" { send_http2(e, timeout_ms) } else { send_http(e, timeout_ms) }
+    r.latency_ms = now_ms() - start
+    r
+}
+
+fn send_http(e: wb.Envelope, timeout_ms: u64) -> wb.ReplayResult needs { http.Client } {
+    let method = method_of(e.method()) ?? return failed(e, "cannot send method \"${e.method()}\"")
+    let req = http.ClientRequest.new(method, e.target)
+    req.timeout = http.ClientTimeout { connect_ms: std.num.min(timeout_ms, 10_000), headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+    let has_type = false
+    for h in e.headers {
+        if is_managed(h.name) { continue }
+        if wb.lower(h.name) == "content-type" { has_type = true }
+        try { req.headers.append(h.name, h.value)? } catch { _ => return failed(e, "header \"${h.name}\" cannot be sent") }
+    }
+    if !e.body.is_empty() {
+        req.body = .Bytes { data: std.bytes.of_str(e.body) }
+        if !has_type {
+            let kind = if e.protocol == .JsonRpc || wb.codec.json.parse_body(e.body).is_some() { "application/json" } else { "text/plain; charset=utf-8" }
+            try { req.headers.append("Content-Type", kind)? } catch { _ => {} }
+        }
+    }
+    try {
+        let resp = http.Client.execute(req)?
+        let out = wb.ReplayResult { envelope_id: e.id.clone(), status_code: resp.status.to_u64(), body: body_text(resp.bytes()) }
+        for h in resp.headers.entries() { out.headers.push(wb.Header { name: h.name.clone(), value: std.text.from_utf8_slice(h.value) ?? "?" }) }
+        out
+    } catch { err => failed(e, err.describe()) }
+}
+
+fn send_http2(e: wb.Envelope, timeout_ms: u64) -> wb.ReplayResult
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    try { exchange_http2(e, timeout_ms)? } catch {
+        http.BadUrl { url } => failed(e, "bad url $url"),
+        http.H2Error { code, .. } => failed(e, "HTTP/2: $code"),
+        http.FetchError.Timeout {} => failed(e, "no answer within $timeout_ms ms"),
+        http.FetchError.Network { err } => failed(e, "${err.path}: ${err.kind.message()}"),
+        http.FetchError.NoAddress { host } => failed(e, "no address for $host"),
+        http.FetchError.Tls { err } => failed(e, "TLS: $err"),
+        _ => failed(e, "the HTTP/2 exchange failed"),
+    }
+}
+
+/// One request on its own HTTP/2 connection: ALPN `h2` for https, prior knowledge for http.
+fn exchange_http2(e: wb.Envelope, timeout_ms: u64) -> wb.ReplayResult
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { http.BadUrl, http.H2Error, http.FetchError }
+{
+    let method = method_of(e.method()) ?? return failed(e, "cannot send method \"${e.method()}\"")
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let url = http.parse_url(e.target)?
+    let message = http.H2Message.request(method, url)?
+    for h in e.headers {
+        let n = wb.lower(h.name)
+        // HTTP/2 forbids the hop-by-hop headers of a captured HTTP/1.1 request.
+        if is_managed(n) || n == "te" || n == "upgrade" || n == "keep-alive" || n == "proxy-connection" { continue }
+        message.headers.push(http.H2Field.new(n, h.value))
+    }
+    message.body.push_bytes(std.bytes.of_str(e.body))
+    let roots = if url.scheme is .Https { try { tls.TrustStore.system()? } catch { _ => return failed(e, "the system certificates could not be read") } } else { tls.TrustStore.new() }
+    let socket = http.H2Socket.connect(url, http.H2Policy { allow_http: true, allow_private_ips: true }, roots, http.H2Config { max_body: MAX_H2_BODY, max_buffered: 2 * MAX_H2_BODY }, deadline)?
+    defer http.H2Socket.close(move socket)
+    let id = socket.request(message)?
+    loop {
+        match socket.next(deadline)? {
+            .Some(.Message { stream, message }) => {
+                if stream != id { continue }
+                let out = wb.ReplayResult { envelope_id: e.id.clone(), body: body_text(message.body) }
+                for f in message.headers {
+                    let name = std.text.from_utf8_slice(f.name) ?? "?"
+                    let value = std.text.from_utf8_slice(f.value) ?? "?"
+                    if name == ":status" { out.status_code = std.num.parse_u64(value) ?? 0 } else { out.headers.push(wb.Header { name, value }) }
+                }
+                return out
+            }
+            .Some(.Reset { code, .. }) => return failed(e, "the server reset the HTTP/2 stream (code $code)"),
+            .Some(.GoAway { code, .. }) => { if code != 0 { return failed(e, "the server closed the HTTP/2 connection (code $code)") } }
+            .Some(.Informational { .. }) => {}
+            .None => return failed(e, "the server closed the HTTP/2 connection without an answer"),
+        }
+    }
+}
+
+/// Splits `[http(s)://]host:port/pkg.Service/Method`.
+fn grpc_target(t: str) -> Option<(str, u64, str, bool)> {
+    let tls = t.starts_with("https://") || t.starts_with("grpcs://")
+    let rest = match (try t.find("://")) { .Ok(i) => t[i + 3..t.len()].clone(), .Err(_) => t.clone() }
+    let slash = rest.find("/") ?? return .None
+    let authority = rest[0..slash].clone()
+    let path = rest[slash..rest.len()].clone()
+    if path.split("/").len() != 3 { return .None }
+    let colon = authority.len()
+    while colon > 0 && authority.byte(colon - 1) != ':' { colon -= 1 }
+    if colon == 0 { return .Some((authority, if tls { 443 } else { 80 }, path, tls)) }
+    let port = std.num.parse_u64(authority[colon..authority.len()]) ?? return .None
+    if port > 65535 { return .None }
+    .Some((authority[0..colon - 1].clone(), port, path, tls))
+}
+
+fn grpc_status(e: wb.Envelope, s: grpc.Status) -> wb.ReplayResult {
+    // The call was answered when the server chose the status, but this package reports its own failures the same way.
+    if s.code == .Unavailable || s.code == .DeadlineExceeded || s.code == .Cancelled { return failed(e, "gRPC ${s.code}: ${s.message}") }
+    wb.ReplayResult { envelope_id: e.id.clone(), status_code: 200, headers: [
+        wb.Header { name: "grpc-status", value: "${s.code.to_u8()}" }, wb.Header { name: "grpc-message", value: s.message.clone() },
+    ] }
+}
+
+/// Decodes a gRPC body: one base64 message per line. No line at all is one empty message.
+fn grpc_messages(body: str) -> Vec<Vec<u8>> fails { std.Malformed } {
+    let out = Vec.new<Vec<u8>>()
+    for line in body.split("\n") { if !line.trim().is_empty() { out.push(std.enc.base64_decode_vec(line.trim(), .Standard)?) } }
+    if out.is_empty() { out.push([]) }
+    out
+}
+
+/// Sends every message, then reads until the server ends the stream. This covers unary calls and, for a request known
+/// in advance, client, server and two-way streaming. The answer has one `base64:` line per message.
+fn send_grpc(e: wb.Envelope, timeout_ms: u64) -> wb.ReplayResult
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    let .Some(t) = grpc_target(e.target) else { return failed(e, "a gRPC target looks like host:port/package.Service/Method") }
+    let messages = try { grpc_messages(e.body)? } catch { std.Malformed { at } => return failed(e, "the gRPC body is not base64 (at byte $at)") }
+    try {
+        let config = if t.3 {
+            let roots = try { tls.TrustStore.system()? } catch { _ => return failed(e, "the system certificates could not be read") }
+            grpc.ChannelConfig.tls(t.0, t.1.to_u16(), move roots)?
+        } else { grpc.ChannelConfig.cleartext(t.0, t.1.to_u16())? }
+        let channel = grpc.Channel.open(config.with_private_ips().with_connect_timeout_ms(std.num.min(timeout_ms, 10_000)).with_default_timeout_ms(timeout_ms))?
+        defer grpc.Channel.close(move channel)
+        let meta = grpc.Metadata.new()
+        for h in e.headers {
+            let n = wb.lower(h.name)
+            if is_managed(n) || n.starts_with("grpc-") || n == "content-type" || n == "te" || n == "user-agent" { continue }
+            meta.append(n, h.value)?
+        }
+        let call = channel.open_call(t.2, grpc.CallOptions.default().with_metadata(meta).with_timeout_ms(timeout_ms), .Open)?
+        for i in 0..messages.len() {
+            if i + 1 < messages.len() { channel.send(call.0, messages[i])? } else { channel.send_last(call.0, messages[i])? }
+        }
+        let lines = Vec.new<str>()
+        let total: u64 = 0
+        while channel.recv(call.1)? is .Some(m) {
+            total += m.len()
+            if total > MAX_GRPC_REPLY { return failed(e, "the gRPC answer is larger than 64 MiB") }
+            lines.push("base64:${encode(m)}")
+        }
+        let out = wb.ReplayResult { envelope_id: e.id.clone(), status_code: 200, body: std.text.join(lines, "\n") }
+        out.headers.push(wb.Header { name: "grpc-status", value: "0" })
+        out
+    } catch { grpc.Status { code, message, details_bin } => grpc_status(e, grpc.Status { code, message, details_bin }) }
+}

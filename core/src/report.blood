@@ -1,0 +1,164 @@
+/// Machine-readable reports: fixed key order, input order, no timestamps. Everything in them is masked.
+namespace wb.report
+
+fn q(s: str) -> str { wb.codec.json.quote(s) }
+
+fn push_hunks(mut out: str, hs: Vec<wb.Hunk>) {
+    out.push("[")
+    for i in 0..hs.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"kind\":\"${kind_name(hs[i].kind)}\",\"path\":${q(hs[i].path)},\"before\":${q(hs[i].before)},\"after\":${q(hs[i].after)}}")
+    }
+    out.push("]")
+}
+
+pub fn kind_name(k: wb.HunkKind) -> str {
+    match k { .Added => "added", .Removed => "removed", .Changed => "changed", .Context => "context" }
+}
+
+fn push_comparison(mut out: str, c: wb.engine.baseline.Comparison) {
+    let d = c.report
+    out.push("{\"id\":${q(c.id)},\"outcome\":\"${c.outcome.name()}\",\"status_before\":${d.status_before},\"status_after\":${d.status_after},\"header_changes\":")
+    push_hunks(mut out, d.header_changes)
+    out.push(",\"body_hunks\":")
+    push_hunks(mut out, d.body_hunks)
+    out.push(",\"ignored_paths\":[")
+    for i in 0..d.ignored_paths.len() { if i > 0 { out.push(",") }; out.push(q(d.ignored_paths[i])) }
+    out.push("]}")
+}
+
+pub struct Counts { same: u64 = 0, drift: u64 = 0, missing: u64 = 0, fresh: u64 = 0 }
+
+pub fn count(cs: Vec<wb.engine.baseline.Comparison>) -> Counts {
+    let n = Counts {}
+    for c in cs { match c.outcome { .Same => n.same += 1, .Drift => n.drift += 1, .Missing => n.missing += 1, .New => n.fresh += 1 } }
+    n
+}
+
+fn push_counts(mut out: str, cs: Vec<wb.engine.baseline.Comparison>) {
+    let n = count(cs)
+    out.push("{\"same\":${n.same},\"drift\":${n.drift},\"missing\":${n.missing},\"new\":${n.fresh}}")
+}
+
+fn push_comparisons(mut out: str, cs: Vec<wb.engine.baseline.Comparison>) {
+    out.push("[")
+    for i in 0..cs.len() { if i > 0 { out.push(",") }; push_comparison(mut out, cs[i]) }
+    out.push("]")
+}
+
+pub fn failures(rs: Vec<wb.ReplayResult>) -> u64 {
+    let n: u64 = 0
+    for r in rs { if !r.error.is_empty() { n += 1 } }
+    n
+}
+
+/// `rs` must be masked already.
+pub fn replay_json(rs: Vec<wb.ReplayResult>, cs: Vec<wb.engine.baseline.Comparison>, problems: u64) -> str {
+    let out = "{\"version\":1,\"command\":\"replay\",\"summary\":{\"total\":${rs.len()},\"failed\":${failures(rs)},\"input_problems\":$problems,\"comparison\":"
+    push_counts(mut out, cs)
+    out.push("},\"results\":[")
+    for i in 0..rs.len() { if i > 0 { out.push(",") }; out.push(wb.codec.envelope.result_to_line(rs[i])) }
+    out.push("],\"comparisons\":")
+    push_comparisons(mut out, cs)
+    out.push("}\n")
+    out
+}
+
+pub fn diff_json(cs: Vec<wb.engine.baseline.Comparison>) -> str {
+    let out = "{\"version\":1,\"command\":\"diff\",\"summary\":"
+    push_counts(mut out, cs)
+    out.push(",\"comparisons\":")
+    push_comparisons(mut out, cs)
+    out.push("}\n")
+    out
+}
+
+pub fn describe(c: wb.engine.baseline.Comparison) -> str {
+    let out = ""
+    let d = c.report
+    if c.outcome == .Missing { return "in the baseline but not in the run\n" }
+    if d.status_before != d.status_after { out.push("status ${d.status_before} -> ${d.status_after}\n") }
+    for h in d.header_changes { out.push("header ${h.path}: ${h.before} -> ${h.after}\n") }
+    for h in d.body_hunks { out.push("${kind_name(h.kind)} ${h.path}: ${h.before} -> ${h.after}\n") }
+    out
+}
+
+fn xml(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '&' { out.push("&amp;") }
+        else if c == '<' { out.push("&lt;") }
+        else if c == '>' { out.push("&gt;") }
+        else if c == '"' { out.push("&quot;") }
+        else if c == '\n' { out.push("&#10;") }
+        // XML 1.0 has no way to write these.
+        else if (c < 32 && c != '\t') || c == 0xfffe || c == 0xffff { out.push("?") }
+        else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+fn seconds(ms: u64) -> str {
+    let f = ms % 1000
+    let zeros = if f < 10 { "00" } else if f < 100 { "0" } else { "" }
+    "${ms / 1000}.$zeros$f"
+}
+
+/// One test case per comparison, or per result when there was nothing to compare with.
+pub fn junit(rs: Vec<wb.ReplayResult>, cs: Vec<wb.engine.baseline.Comparison>) -> str {
+    let body = ""
+    let failed: u64 = 0
+    let errors: u64 = 0
+    let total: u64 = 0
+    let done = Set.new<str>()
+    for c in cs {
+        total += 1
+        done.insert(c.id.clone())
+        let r = wb.engine.baseline.find(rs, c.id)
+        let time = match r { .Some(x) => x.latency_ms, .None => 0 }
+        let error = match r { .Some(x) => x.error.clone(), .None => "" }
+        body.push("  <testcase classname=\"wirebench\" name=\"${xml(c.id)}\" time=\"${seconds(time)}\"")
+        if !error.is_empty() { errors += 1; body.push("><error message=\"${xml(error)}\"/></testcase>\n") }
+        else if c.outcome == .Drift || c.outcome == .Missing {
+            failed += 1
+            body.push("><failure message=\"${c.outcome.name()}\">${xml(describe(c))}</failure></testcase>\n")
+        } else { body.push("/>\n") }
+    }
+    for r in rs {
+        if done.contains(r.envelope_id) { continue }
+        total += 1
+        body.push("  <testcase classname=\"wirebench\" name=\"${xml(r.envelope_id)}\" time=\"${seconds(r.latency_ms)}\"")
+        if r.error.is_empty() { body.push("/>\n") }
+        else { errors += 1; body.push("><error message=\"${xml(r.error)}\"/></testcase>\n") }
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuite name=\"wirebench\" tests=\"$total\" failures=\"$failed\" errors=\"$errors\">\n$body</testsuite>\n"
+}
+
+fn pad(s: str, w: u64) -> str {
+    let out = s.clone()
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    while n < w { out.push(" "); n += 1 }
+    out
+}
+
+pub fn human(rs: Vec<wb.ReplayResult>, cs: Vec<wb.engine.baseline.Comparison>) -> str {
+    let out = ""
+    for r in rs {
+        let what = if r.error.is_empty() { "${r.status_code}" } else { "ERR" }
+        out.push("${pad(what, 4)} ${pad("${r.latency_ms}ms", 8)} ${r.envelope_id}")
+        if !r.error.is_empty() { out.push("  ${r.error}") }
+        out.push("\n")
+    }
+    for c in cs {
+        if c.outcome == .Same { continue }
+        out.push("${c.outcome.name()}: ${c.id}\n")
+        if c.outcome != .New { for l in describe(c).lines() { out.push("  $l\n") } }
+    }
+    if cs.len() > 0 {
+        let n = count(cs)
+        out.push("${n.same} same, ${n.drift} drifted, ${n.missing} missing, ${n.fresh} new\n")
+    }
+    if rs.len() > 0 { out.push("${rs.len()} replayed, ${failures(rs)} failed\n") }
+    out
+}

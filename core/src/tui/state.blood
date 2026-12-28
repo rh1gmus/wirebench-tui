@@ -1,0 +1,609 @@
+/// Everything the screen depends on, and what each key does to it. Pure: keys go in, `Effect`s come out,
+/// and the terminal host carries them out.
+namespace wb.tui.state
+
+@derive(Copy, Eq, Show)
+pub enum Key {
+    Char(u32), Up, Down, Left, Right, PageUp, PageDown, Home, End,
+    Enter, Escape, Tab, BackTab, Backspace, Delete, CtrlC, CtrlN, CtrlU, None,
+}
+
+@derive(Eq, Show)
+pub enum Effect {
+    /// Send these envelopes, already resolved against nothing: the host resolves them with `env`.
+    Replay { items: Vec<u64> },
+    Cancel,
+    /// Write the masked results of this session.
+    Save { path: str },
+    /// Write the masked requests.
+    Export { path: str },
+    Quit,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mark {
+    Unsent, Running,
+    /// Answered, with nothing to compare against.
+    Ok,
+    /// Answered with an HTTP, gRPC or JSON-RPC error.
+    Refused,
+    Same, Drift,
+    /// No answer.
+    Failed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum View { Response, Unified, Split }
+
+@derive(Copy, Eq, Show)
+pub enum StatusFilter { All, Good, Drift, Failed, Unsent }
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Browse, Filter, Save, Export, EnvEdit, RequestEdit, Help }
+
+/// One line of text being edited. `cursor` is a byte offset on a character boundary.
+pub struct Field {
+    label: str,
+    text: str = "",
+    cursor: u64 = 0,
+    /// Shown masked until it is typed over or opened with an arrow key.
+    hidden: bool = false,
+}
+
+@derive(Copy, Eq)
+pub struct Tone { fg: u32 = wb.tui.frame.INK, bold: bool = false }
+pub struct Seg { text: str, tone: Tone = Tone {} }
+/// A line of a pane. `right` is used by the side-by-side view only.
+pub struct Row { segs: Vec<Seg> = [], right: Vec<Seg> = [], split: bool = false }
+
+pub struct State {
+    title: str,
+    envelopes: Vec<wb.Envelope>,
+    environments: Vec<wb.Environment>,
+    env: u64 = 0,
+    baseline: Vec<wb.ReplayResult> = [],
+    problems: u64 = 0,
+    extra_redact: Vec<str> = [],
+    diff: wb.codec.diff.Options = wb.codec.diff.Options {},
+
+    results: Vec<Option<wb.ReplayResult>> = [],
+    previous: Vec<Option<wb.ReplayResult>> = [],
+    marks: Vec<Mark> = [],
+    batch_total: u64 = 0,
+    batch_done: u64 = 0,
+
+    /// Indexes into `envelopes` that pass the filters.
+    shown: Vec<u64> = [],
+    cursor: u64 = 0,
+    focus: u64 = 0,
+    scroll: Vec<u64> = [0, 0],
+    page: u64 = 10,
+    query: str = "",
+    protocol: Option<wb.Protocol> = .None,
+    status: StatusFilter = .All,
+    view: View = .Response,
+    raw: bool = false,
+    unmask: bool = false,
+
+    mode: Mode = .Browse,
+    fields: Vec<Field> = [],
+    field: u64 = 0,
+    notice: str = "",
+    notice_bad: bool = false,
+    effects: Vec<Effect> = [],
+
+    request_rows: Vec<Row> = [],
+    response_rows: Vec<Row> = [],
+    report: Option<wb.DiffReport> = .None,
+    /// What the shown diff compares with: `baseline`, `recording`, `last run`, or nothing.
+    base_name: str = "",
+}
+
+pub fn State.new(title: str, book: wb.codec.collection.Workbook, env: wb.Environment, baseline: Vec<wb.ReplayResult>) -> State {
+    let st = State { title: title.clone(), envelopes: book.envelopes.clone(), environments: book.environments.clone(), baseline: baseline.clone(), problems: book.problems.len() }
+    let at: Option<u64> = .None
+    for i in 0..st.environments.len() { if st.environments[i].name == env.name { at = .Some(i) } }
+    // `env` can hold --var values, so it replaces the one from the file.
+    match at {
+        .Some(i) => { st.env = i; st.environments[i] = env.clone() }
+        .None => { st.env = st.environments.len(); st.environments.push(env.clone()) }
+    }
+    for _ in 0..st.envelopes.len() { st.results.push(.None); st.previous.push(.None); st.marks.push(.Unsent) }
+    // A file of saved results opens with them in place.
+    for i in 0..st.envelopes.len() {
+        if wb.engine.baseline.find(book.results, st.envelopes[i].id) is .Some(r) { st.results[i] = .Some(r); st.marks[i] = st.judge(i) }
+    }
+    if st.problems > 0 { st.say("${st.problems} problems in the input: run `replay --json` or `redact` to list them", true) }
+    st.refilter()
+    st
+}
+
+pub fn State.current_env(st: State) -> wb.Environment { st.environments[st.env].clone() }
+
+pub fn State.policy(st: State) -> wb.codec.redact.Policy {
+    let p = wb.codec.redact.Policy.default()
+    for r in st.extra_redact { p.json_paths.push(r.clone()) }
+    p.with_env(st.current_env())
+}
+
+/// Index of the selected envelope.
+pub fn State.selected(st: State) -> Option<u64> {
+    if st.cursor < st.shown.len() { .Some(st.shown[st.cursor]) } else { .None }
+}
+
+pub fn State.say(mut st: State, text: str, bad: bool) { st.notice = text.clone(); st.notice_bad = bad }
+
+pub fn State.busy(st: State) -> bool { st.batch_done < st.batch_total }
+
+pub fn State.count(st: State, m: Mark) -> u64 {
+    let n: u64 = 0
+    for x in st.marks { if x == m { n += 1 } }
+    n
+}
+
+// --- results ---
+
+fn base_for(st: State, i: u64) -> (str, Option<wb.ReplayResult>) {
+    if wb.engine.baseline.find(st.baseline, st.envelopes[i].id) is .Some(r) { return ("baseline", .Some(r)) }
+    if wb.codec.envelope.recorded_response(st.envelopes[i]) is .Some(r) { return ("recording", .Some(r)) }
+    if st.previous[i].is_some() { return ("last run", st.previous[i].clone()) }
+    ("", .None)
+}
+
+/// Whether the answer itself reports an error.
+pub fn is_refusal(e: wb.Envelope, r: wb.ReplayResult) -> bool {
+    if r.status_code >= 400 { return true }
+    match e.protocol {
+        .Grpc => (wb.find_header(r.headers, "grpc-status") ?? "0") != "0",
+        .JsonRpc => match wb.codec.json.parse_body(r.body) { .Some(v) => wb.codec.json.member(v, "error") is .Some(.Object { .. }), .None => true },
+        _ => false,
+    }
+}
+
+fn State.judge(st: State, i: u64) -> Mark {
+    let .Some(r) = st.results[i].clone() else { return .Unsent }
+    if !r.error.is_empty() { return .Failed }
+    let base = base_for(st, i)
+    match base.1 {
+        .Some(b) => if wb.codec.diff.compare(b, r, st.diff, st.policy()).matched { .Same } else { .Drift },
+        .None => if is_refusal(st.envelopes[i], r) { .Refused } else { .Ok },
+    }
+}
+
+/// The host has sent item `i`.
+pub fn State.started(mut st: State, i: u64) { st.marks[i] = .Running }
+
+pub fn State.deliver(mut st: State, i: u64, r: wb.ReplayResult) {
+    st.batch_done = std.num.min(st.batch_done + 1, st.batch_total)
+    st.previous[i] = st.results[i].clone()
+    st.results[i] = .Some(r.clone())
+    st.marks[i] = st.judge(i)
+    if !st.busy() {
+        let bad = st.count(.Failed)
+        let drift = st.count(.Drift)
+        if st.batch_total > 1 { st.say("batch done: ${st.batch_total} sent · $drift drifted · $bad failed", bad + drift > 0) } else { st.notice = "" }
+        st.batch_total = 0
+        st.batch_done = 0
+    }
+    st.refilter()
+}
+
+/// The host has stopped a batch: whatever was still out has no answer.
+pub fn State.cancelled(mut st: State) {
+    for i in 0..st.marks.len() { if st.marks[i] == .Running { st.marks[i] = st.judge(i) } }
+    st.say("cancelled after ${st.batch_done} of ${st.batch_total}", true)
+    st.batch_total = 0
+    st.batch_done = 0
+    st.refilter()
+}
+
+/// The masked results of this session, in list order.
+pub fn State.snapshot(st: State) -> Vec<wb.ReplayResult> {
+    let out = Vec.new<wb.ReplayResult>()
+    let p = st.policy()
+    for r in st.results { if r is .Some(x) { out.push(wb.codec.redact.mask_result(x, p)) } }
+    out
+}
+
+pub fn State.sanitized(st: State) -> Vec<wb.Envelope> {
+    let out = Vec.new<wb.Envelope>()
+    let p = st.policy()
+    for i in st.shown { out.push(wb.codec.redact.mask_envelope(st.envelopes[i], p)) }
+    out
+}
+
+// --- filters ---
+
+fn passes(st: State, i: u64) -> bool {
+    let e = st.envelopes[i]
+    if st.protocol is .Some(p) { if e.protocol != p { return false } }
+    let m = st.marks[i]
+    let ok = match st.status {
+        .All => true,
+        .Good => m == .Ok || m == .Same,
+        .Drift => m == .Drift,
+        .Failed => m == .Failed || m == .Refused,
+        .Unsent => m == .Unsent,
+    }
+    ok && wb.cli.matches(e, st.query)
+}
+
+/// Rebuilds the list and keeps the same request selected when it is still there.
+pub fn State.refilter(mut st: State) {
+    let keep = st.selected()
+    st.shown.clear()
+    for i in 0..st.envelopes.len() { if passes(st, i) { st.shown.push(i) } }
+    if keep is .Some(k) { for n in 0..st.shown.len() { if st.shown[n] == k { st.cursor = n } } }
+    st.cursor = if st.shown.is_empty() { 0 } else { std.num.min(st.cursor, st.shown.len() - 1) }
+    st.refresh()
+}
+
+// --- pane contents ---
+
+const MAX_SHOWN: u64 = 256 * 1024
+
+fn seg(text: str, fg: u32) -> Seg { Seg { text: text.clone(), tone: Tone { fg } } }
+fn row(move segs: Vec<Seg>) -> Row { Row { segs } }
+fn head(text: str) -> Row { row([Seg { text: text.clone(), tone: Tone { fg: wb.tui.frame.LINK, bold: true } }]) }
+
+fn push_body(mut out: Vec<Row>, body: str, raw: bool) {
+    if body.is_empty() { out.push(row([seg("empty", wb.tui.frame.MUTE)])); return }
+    let text = body.clone()
+    let is_json = false
+    if !raw { if wb.codec.json.parse_body(body) is .Some(v) { text = wb.codec.json.pretty(v); is_json = true } }
+    let cut = text.len()
+    if cut > MAX_SHOWN { cut = text.floor_char_boundary(MAX_SHOWN) }
+    let head_text = text[0..cut].clone()
+    for line in head_text.split("\n") {
+        let colon = if is_json { line.find("\": ") ?? line.len() } else { line.len() }
+        if colon < line.len() {
+            out.push(row([seg(line[0..colon + 1].clone(), wb.tui.frame.LINK), seg(line[colon + 1..line.len()].clone(), wb.tui.frame.INK)]))
+        } else { out.push(row([seg(line.replace("\t", "    "), wb.tui.frame.INK)])) }
+    }
+    if cut < text.len() { out.push(row([seg("… ${text.len() - cut} more bytes", wb.tui.frame.WARN)])) }
+}
+
+fn push_headers(mut out: Vec<Row>, hs: Vec<wb.Header>) {
+    for h in hs {
+        out.push(row([seg("${h.name}: ", wb.tui.frame.MUTE), seg(h.value, if h.value.contains(wb.MASK) { wb.tui.frame.WARN } else { wb.tui.frame.INK })]))
+    }
+}
+
+/// Rebuilds the text of the two right-hand panes. Called when what they show changes, not on every frame.
+pub fn State.refresh(mut st: State) {
+    st.request_rows = Vec.new<Row>()
+    st.response_rows = Vec.new<Row>()
+    st.report = .None
+    st.base_name = ""
+    let .Some(i) = st.selected() else { return }
+    let p = st.policy()
+    let env = st.current_env()
+    let e = st.envelopes[i].clone()
+    let shown = if st.unmask { e.clone() } else { wb.codec.redact.mask_envelope(e, p) }
+    let q = Vec.new<Row>()
+    q.push(row([Seg { text: "${e.method()} ", tone: Tone { fg: wb.tui.frame.GO, bold: true } }, seg(shown.target, wb.tui.frame.BRIGHT)]))
+    // The live preview: what would be sent with the chosen environment.
+    match (try wb.codec.template.interpolate(e.target, env)) {
+        .Ok(url) => if url != e.target {
+            q.push(row([seg("→ ", wb.tui.frame.BRAND), seg(if st.unmask { url } else { wb.codec.redact.mask_url(url, p) }, wb.tui.frame.LINK)]))
+        },
+        .Err(err) => q.push(row([seg("→ ${err.message()}", wb.tui.frame.BAD)])),
+    }
+    let used = wb.codec.template.names_used(e)
+    if !used.is_empty() {
+        q.push(head("VARIABLES · ${env.name}"))
+        for n in used {
+            match wb.codec.template.lookup(env, n) {
+                .Some(v) => {
+                    let hide = !st.unmask && wb.codec.redact.is_secret_name(n)
+                    q.push(row([seg("$n = ", wb.tui.frame.MUTE), if hide { seg(wb.MASK, wb.tui.frame.WARN) } else { seg(if st.unmask { v } else { wb.codec.redact.mask_url(v, p) }, wb.tui.frame.INK) }]))
+                }
+                .None => q.push(row([seg("$n = ", wb.tui.frame.MUTE), seg("not set", wb.tui.frame.BAD)])),
+            }
+        }
+    }
+    if !shown.headers.is_empty() { q.push(head("HEADERS")); push_headers(mut q, shown.headers) }
+    q.push(head(if e.meta_value("encoding") == "base64" { "BODY · base64, not masked" } else { "BODY" }))
+    push_body(mut q, shown.body, st.raw)
+    st.request_rows = q
+
+    let .Some(r) = st.results[i].clone() else { return }
+    let base = base_for(st, i)
+    st.base_name = base.0.clone()
+    if base.1 is .Some(b) { st.report = .Some(wb.codec.diff.compare(b, r, st.diff, p)) }
+    st.response_rows = if st.view == .Response { response_rows(if st.unmask { r } else { wb.codec.redact.mask_result(r, p) }, st.raw) }
+        else { match st.report.clone() { .Some(d) => diff_rows(d, st.view == .Split), .None => [row([seg("nothing to compare with yet: replay again, or open with --baseline", wb.tui.frame.MUTE)])] } }
+}
+
+fn response_rows(r: wb.ReplayResult, raw: bool) -> Vec<Row> {
+    let out = Vec.new<Row>()
+    if !r.error.is_empty() { out.push(row([seg(r.error, wb.tui.frame.BAD)])); if r.status_code == 0 { return out } }
+    if !r.headers.is_empty() { out.push(head("HEADERS")); push_headers(mut out, r.headers) }
+    out.push(head("BODY"))
+    push_body(mut out, r.body, raw)
+    out
+}
+
+fn one_line(s: str) -> str { s.replace("\n", "⏎") }
+
+fn push_hunk(mut out: Vec<Row>, h: wb.Hunk, name: str, split: bool) {
+    let removed = h.kind == .Removed || h.kind == .Changed
+    let added = h.kind == .Added || h.kind == .Changed
+    if split {
+        let left = if removed { seg(one_line(h.before), wb.tui.frame.BAD) } else { seg("", wb.tui.frame.MUTE) }
+        let right = if added { seg(one_line(h.after), wb.tui.frame.GO) } else { seg("", wb.tui.frame.MUTE) }
+        out.push(Row { segs: [seg("$name ", wb.tui.frame.MUTE), left], right: [seg("$name ", wb.tui.frame.MUTE), right], split: true })
+        return
+    }
+    if removed { out.push(row([seg("- ", wb.tui.frame.BAD), seg("$name ", wb.tui.frame.MUTE), seg(one_line(h.before), wb.tui.frame.BAD)])) }
+    if added { out.push(row([seg("+ ", wb.tui.frame.GO), seg("$name ", wb.tui.frame.MUTE), seg(one_line(h.after), wb.tui.frame.GO)])) }
+}
+
+fn diff_rows(d: wb.DiffReport, split: bool) -> Vec<Row> {
+    let out = Vec.new<Row>()
+    if d.matched { out.push(row([Seg { text: "no differences", tone: Tone { fg: wb.tui.frame.GO, bold: true } }])) }
+    if d.status_before != d.status_after {
+        out.push(head("STATUS"))
+        push_hunk(mut out, wb.Hunk { kind: .Changed, path: "status", before: "${d.status_before}", after: "${d.status_after}" }, "status", split)
+    }
+    if !d.header_changes.is_empty() { out.push(head("HEADERS")); for h in d.header_changes { push_hunk(mut out, h, h.path, split) } }
+    if !d.body_hunks.is_empty() { out.push(head("BODY")); for h in d.body_hunks { push_hunk(mut out, h, h.path, split) } }
+    if !d.ignored_paths.is_empty() { out.push(row([seg("ignored: ${std.text.join(d.ignored_paths, ", ")}", wb.tui.frame.MUTE)])) }
+    out
+}
+
+// --- editing ---
+
+fn prev_boundary(s: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    s.floor_char_boundary(at - 1)
+}
+
+fn next_boundary(s: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    std.num.min(i, s.len())
+}
+
+fn Field.insert(mut f: Field, text: str) {
+    if f.hidden { f.text = ""; f.cursor = 0; f.hidden = false }
+    f.text = "${f.text[0..f.cursor]}$text${f.text[f.cursor..f.text.len()]}"
+    f.cursor += text.len()
+}
+
+fn Field.cut(mut f: Field, from: u64, to: u64) {
+    f.text = "${f.text[0..from]}${f.text[to..f.text.len()]}"
+    f.cursor = from
+}
+
+pub fn Field.key(mut f: Field, k: Key) {
+    match k {
+        .Char(c) => { let s = ""; wb.tui.frame.push(mut s, c); f.insert(s) }
+        .CtrlN => f.insert("\n"),
+        .Backspace => if f.hidden { f.insert("") } else if f.cursor > 0 { f.cut(prev_boundary(f.text, f.cursor), f.cursor) },
+        .Delete => if f.hidden { f.insert("") } else if f.cursor < f.text.len() { f.cut(f.cursor, next_boundary(f.text, f.cursor)) },
+        .CtrlU => { f.hidden = false; f.text = ""; f.cursor = 0 }
+        .Left => if f.hidden { f.hidden = false } else { f.cursor = prev_boundary(f.text, f.cursor) },
+        .Right => if f.hidden { f.hidden = false } else if f.cursor < f.text.len() { f.cursor = next_boundary(f.text, f.cursor) },
+        .Home => { f.hidden = false; f.cursor = 0 }
+        .End => { f.hidden = false; f.cursor = f.text.len() }
+        _ => {}
+    }
+}
+
+fn field(label: str, text: str, hidden: bool) -> Field { Field { label: label.clone(), text: text.clone(), cursor: text.len(), hidden } }
+
+fn State.open(mut st: State, mode: Mode, move fields: Vec<Field>) {
+    st.mode = mode
+    st.fields = fields
+    st.field = 0
+    st.notice = ""
+}
+
+fn open_env(mut st: State) {
+    let fs = Vec.new<Field>()
+    for v in st.current_env().vars { fs.push(field(v.name, v.value, !st.unmask && !v.value.is_empty() && wb.codec.redact.is_secret_name(v.name))) }
+    fs.push(field("+ NAME=VALUE", "", false))
+    st.open(.EnvEdit, fs)
+}
+
+fn open_request(mut st: State) {
+    let .Some(i) = st.selected() else { return }
+    let e = st.envelopes[i].clone()
+    let p = st.policy()
+    let fs = Vec.new<Field>()
+    fs.push(field("method", e.method(), false))
+    fs.push(field("target", e.target, !st.unmask && wb.codec.redact.mask_url(e.target, p) != e.target))
+    let masked = wb.codec.redact.mask_headers(e.headers, p)
+    for n in 0..e.headers.len() {
+        let h = e.headers[n]
+        fs.push(field("header", "${h.name}: ${h.value}", !st.unmask && masked[n].value != h.value))
+    }
+    fs.push(field("+ header", "", false))
+    fs.push(field("body", e.body, !st.unmask && wb.codec.redact.mask_body(e.body, p) != e.body))
+    st.open(.RequestEdit, fs)
+}
+
+fn apply_env(mut st: State) {
+    let vars = Vec.new<wb.EnvVar>()
+    for i in 0..st.fields.len() - 1 { vars.push(wb.EnvVar { name: st.fields[i].label.clone(), value: st.fields[i].text.clone() }) }
+    let more = st.fields[st.fields.len() - 1].text.clone()
+    if !more.trim().is_empty() {
+        let eq = more.find("=") ?? 0
+        if eq == 0 { st.say("a new variable needs NAME=VALUE", true); return }
+        vars.push(wb.EnvVar { name: more[0..eq].trim(), value: more[eq + 1..more.len()].clone() })
+    }
+    st.environments[st.env].vars = vars
+    st.mode = .Browse
+    st.say("environment ${st.environments[st.env].name} changed for this session", false)
+    st.refilter()
+}
+
+fn apply_request(mut st: State) {
+    let .Some(i) = st.selected() else { st.mode = .Browse; return }
+    let headers = Vec.new<wb.Header>()
+    let target = st.fields[1].text.trim()
+    if target.is_empty() { st.say("the target cannot be empty", true); return }
+    for f in st.fields {
+        if (f.label == "header" || f.label == "+ header") && !f.text.trim().is_empty() {
+            let colon = f.text.find(":") ?? 0
+            if colon == 0 { st.say("a header needs Name: value", true); return }
+            headers.push(wb.Header { name: f.text[0..colon].trim(), value: f.text[colon + 1..f.text.len()].trim() })
+        }
+    }
+    let method = st.fields[0].text.trim()
+    let body = st.fields[st.fields.len() - 1].text.clone()
+    st.envelopes[i].target = target
+    st.envelopes[i].headers = headers
+    st.envelopes[i].body = body
+    if !method.is_empty() { wb.set_header(mut st.envelopes[i].meta, "method", method) }
+    st.mode = .Browse
+    st.say("request changed for this session: r sends it", false)
+    st.refilter()
+}
+
+/// What is masked in a field on screen.
+pub fn State.field_text(st: State, i: u64) -> str {
+    let f = st.fields[i]
+    if !f.hidden { return one_line(f.text) }
+    let p = st.policy()
+    if st.mode == .EnvEdit { return wb.MASK.clone() }
+    if f.label == "target" { return wb.codec.redact.mask_url(f.text, p) }
+    if f.label == "body" { return one_line(wb.codec.redact.mask_body(f.text, p)) }
+    let colon = f.text.find(":") ?? 0
+    "${f.text[0..colon]}: ${wb.MASK}"
+}
+
+// --- keys ---
+
+/// Pasted text goes into the field being edited. Anywhere else it is dropped: pasted letters are not commands.
+pub fn State.paste(mut st: State, text: str) {
+    match st.mode {
+        .Filter | .Save | .Export | .EnvEdit | .RequestEdit => { for c in text.trim().chars() { st.key(if c == '\n' { .CtrlN } else { .Char(c) }) } }
+        _ => {}
+    }
+}
+
+pub fn State.key(mut st: State, k: Key) {
+    if k == .None { return }
+    if k == .CtrlC { st.effects.push(.Quit); return }
+    match st.mode {
+        .Browse => browse(mut st, k),
+        .Help => st.mode = .Browse,
+        .Filter => match k {
+            .Enter => { st.mode = .Browse }
+            .Escape => { st.mode = .Browse; st.query = ""; st.refilter() }
+            _ => {
+                st.fields[0].key(k)
+                st.query = st.fields[0].text.clone()
+                st.refilter()
+            }
+        },
+        .Save | .Export => match k {
+            .Escape => st.mode = .Browse,
+            .Enter => {
+                let path = st.fields[0].text.trim()
+                if path.is_empty() { st.say("type a file name", true); return }
+                st.effects.push(if st.mode == .Save { .Save { path } } else { .Export { path } })
+                st.mode = .Browse
+            }
+            _ => st.fields[0].key(k),
+        },
+        .EnvEdit | .RequestEdit => match k {
+            .Escape => { st.mode = .Browse; st.notice = "" }
+            .Enter => if st.mode == .EnvEdit { apply_env(mut st) } else { apply_request(mut st) },
+            .Tab | .Down => st.field = (st.field + 1) % st.fields.len(),
+            .BackTab | .Up => st.field = (st.field + st.fields.len() - 1) % st.fields.len(),
+            _ => st.fields[st.field].key(k),
+        },
+    }
+}
+
+fn move_by(mut st: State, down: bool, n: u64) {
+    if st.focus == 0 {
+        if st.shown.is_empty() { return }
+        let at = if down { std.num.min(st.cursor + n, st.shown.len() - 1) } else { st.cursor - std.num.min(n, st.cursor) }
+        if at != st.cursor {
+            st.cursor = at
+            st.scroll = [0, 0]
+            st.refresh()
+        }
+        return
+    }
+    let i = st.focus - 1
+    let len = if i == 0 { st.request_rows.len() } else { st.response_rows.len() }
+    let last = if len > 0 { len - 1 } else { 0 }
+    st.scroll[i] = if down { std.num.min(st.scroll[i] + n, last) } else { st.scroll[i] - std.num.min(n, st.scroll[i]) }
+}
+
+fn replay(mut st: State, move items: Vec<u64>) {
+    if st.busy() { st.say("a replay is running: c cancels it", true); return }
+    if items.is_empty() { return }
+    st.batch_total = items.len()
+    st.batch_done = 0
+    st.notice = ""
+    st.effects.push(.Replay { items })
+}
+
+fn browse(mut st: State, k: Key) {
+    st.notice = ""
+    match k {
+        .Up => move_by(mut st, false, 1),
+        .Down => move_by(mut st, true, 1),
+        .PageUp => move_by(mut st, false, st.page),
+        .PageDown => move_by(mut st, true, st.page),
+        .Home => move_by(mut st, false, 1_000_000_000),
+        .End => move_by(mut st, true, 1_000_000_000),
+        .Tab | .Right => st.focus = (st.focus + 1) % 3,
+        .BackTab | .Left => st.focus = (st.focus + 2) % 3,
+        .Enter => open_request(mut st),
+        .Escape => if !st.query.is_empty() || st.protocol.is_some() || st.status != .All {
+            st.query = ""
+            st.protocol = .None
+            st.status = .All
+            st.refilter()
+        },
+        .Char(c) => letter(mut st, c),
+        _ => {}
+    }
+}
+
+fn letter(mut st: State, c: u32) {
+    if c == 'q' { st.effects.push(.Quit) }
+    else if c == 'j' { move_by(mut st, true, 1) }
+    else if c == 'k' { move_by(mut st, false, 1) }
+    else if c == 'g' { move_by(mut st, false, 1_000_000_000) }
+    else if c == 'G' { move_by(mut st, true, 1_000_000_000) }
+    else if c == '?' { st.mode = .Help }
+    else if c == '/' { let q = st.query.clone(); st.open(.Filter, [field("filter", q, false)]) }
+    else if c == 'r' { if st.selected() is .Some(i) { replay(mut st, [i]) } }
+    else if c == 'R' { let all = st.shown.clone(); replay(mut st, all) }
+    else if c == 'c' { if st.busy() { st.effects.push(.Cancel) } else { st.say("nothing is running", false) } }
+    else if c == 'd' {
+        st.view = match st.view { .Response => .Unified, .Unified => .Split, .Split => .Response }
+        st.scroll[1] = 0
+        st.refresh()
+    }
+    else if c == 'v' { st.raw = !st.raw; st.scroll = [0, 0]; st.refresh() }
+    else if c == 'm' { st.unmask = !st.unmask; st.refresh() }
+    else if c == 'n' {
+        st.env = (st.env + 1) % st.environments.len()
+        st.say("environment: ${st.environments[st.env].name}", false)
+        st.refresh()
+    }
+    else if c == 'e' { open_env(mut st) }
+    else if c == 'i' { open_request(mut st) }
+    else if c == 'p' {
+        st.protocol = match st.protocol { .None => .Some(.Http), .Some(.Http) => .Some(.Grpc), .Some(.Grpc) => .Some(.JsonRpc), .Some(.JsonRpc) => .Some(.Webhook), _ => .None }
+        st.refilter()
+    }
+    else if c == 'f' {
+        st.status = match st.status { .All => .Good, .Good => .Drift, .Drift => .Failed, .Failed => .Unsent, .Unsent => .All }
+        st.refilter()
+    }
+    else if c == 's' {
+        if st.snapshot().is_empty() { st.say("nothing to save yet: r replays", true) }
+        else { let t = "${st.title}.snapshot.jsonl"; st.open(.Save, [field("save", t, false)]) }
+    }
+    else if c == 'x' { let t = "${st.title}.sanitized.jsonl"; st.open(.Export, [field("export", t, false)]) }
+}

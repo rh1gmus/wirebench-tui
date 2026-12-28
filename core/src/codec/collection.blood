@@ -1,0 +1,175 @@
+/// Opens any supported file as one `Workbook`: `.http`, JSON or YAML collections, HAR, and JSONL captures.
+namespace wb.codec.collection
+
+pub struct Workbook {
+    envelopes: Vec<wb.Envelope> = [],
+    /// Responses saved by an earlier replay.
+    results: Vec<wb.ReplayResult> = [],
+    environments: Vec<wb.Environment> = [],
+    problems: Vec<wb.Problem> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format { HttpFile, Json, Yaml, Jsonl }
+
+fn first_line(text: str) -> str {
+    let end = text.find("\n") ?? text.len()
+    text[0..end].trim()
+}
+
+/// By file name, then by content: a `.json` file whose first line is a whole object is JSONL.
+pub fn detect(path: str, text: str) -> Format {
+    let p = wb.lower(path)
+    if p.ends_with(".http") || p.ends_with(".rest") { return .HttpFile }
+    if p.ends_with(".yaml") || p.ends_with(".yml") { return .Yaml }
+    if p.ends_with(".jsonl") || p.ends_with(".ndjson") { return .Jsonl }
+    if p.ends_with(".har") { return .Json }
+    let head = first_line(text)
+    let head_is_record = match wb.codec.json.parse_body(head) {
+        .Some(v) => wb.codec.json.member(v, "target").is_some() || wb.codec.json.member(v, "envelope_id").is_some(),
+        .None => false,
+    }
+    if head_is_record { return .Jsonl }
+    if text.trim().starts_with("{") { .Json } else { .HttpFile }
+}
+
+pub fn load(path: str, text: str) -> Workbook {
+    let b = match detect(path, text) {
+        .HttpFile => wb.codec.httpfile.parse(text),
+        .Json => load_json(text),
+        .Yaml => load_yaml(text),
+        .Jsonl => {
+            let r = wb.codec.capture.Reader.new()
+            r.feed(text)
+            r.finish()
+            from_reader(r)
+        }
+    }
+    number(mut b)
+    b
+}
+
+/// Gives every envelope a distinct id, so that results can be matched to requests.
+fn number(mut b: Workbook) {
+    let seen = Set.new<str>()
+    let i: u64 = 0
+    for e in mut b.envelopes {
+        i += 1
+        if e.id.is_empty() {
+            let name = e.meta_value("name")
+            e.id = if name.is_empty() { "req-$i" } else { name }
+        }
+        let base = e.id.clone()
+        let n: u64 = 2
+        while seen.contains(e.id) { e.id = "$base#$n"; n += 1 }
+        seen.insert(e.id.clone())
+    }
+}
+
+fn line_at(text: str, at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..std.num.min(at, text.len()) { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+fn load_json(text: str) -> Workbook {
+    try { from_value(wb.codec.json.parse(text)?) } catch {
+        wb.codec.json.BadJson { at } => Workbook { problems: [wb.Problem { line: line_at(text, at), offset: at, message: "not valid JSON" }] }
+    }
+}
+
+fn load_yaml(text: str) -> Workbook {
+    try {
+        let doc = yaml.parse(text)?
+        let root = doc.root_id() ?? return Workbook { problems: [wb.Problem { line: 1, offset: 0, message: "the file is empty" }] }
+        let budget = MAX_YAML_NODES
+        from_value(yaml_value(doc, root, 0, mut budget))
+    } catch {
+        yaml.Error { line, offset, msg, .. } => Workbook { problems: [wb.Problem { line, offset, message: msg }] }
+    }
+}
+
+/// Aliases can multiply a small file into a huge one, so the number of nodes copied out is bounded.
+const MAX_YAML_NODES: u64 = 200_000
+
+fn yaml_value(doc: yaml.Doc, id: yaml.NodeId, depth: u64, mut budget: u64) -> std.json.Value {
+    if depth > 64 || budget == 0 { return .Null }
+    budget -= 1
+    match doc.kind(id) {
+        .Map => {
+            let keys = Vec.new<str>()
+            let values = Vec.new<std.json.Value>()
+            let cur = doc.first_child(id)
+            while cur is .Some(k) {
+                let v = doc.next_child(id, k) ?? break
+                keys.push(doc.as_str(k) ?? "")
+                values.push(yaml_value(doc, v, depth + 1, mut budget))
+                cur = doc.next_child(id, v)
+            }
+            .Object { keys: keys.items, values: values.items }
+        }
+        .Seq => {
+            let items = Vec.new<std.json.Value>()
+            let cur = doc.first_child(id)
+            while cur is .Some(c) {
+                items.push(yaml_value(doc, c, depth + 1, mut budget))
+                cur = doc.next_child(id, c)
+            }
+            .List { items: items.items }
+        }
+        .Alias => match doc.resolve(id) { .Some(t) => yaml_value(doc, t, depth + 1, mut budget), .None => .Null },
+        _ => {
+            let s = doc.as_str(id) ?? ""
+            if doc.scalar_style(id) != .Plain { return .Str { value: s } }
+            if s.is_empty() || s == "null" || s == "~" { return .Null }
+            if s == "true" || s == "false" { return .Bool { value: s == "true" } }
+            // Only what JSON also calls a number: `0x1F` and `007` stay text.
+            match (try wb.codec.json.parse(s)) { .Ok(v) => if v is .Number { .. } { v } else { .Str { value: s } }, .Err(_) => .Str { value: s } }
+        }
+    }
+}
+
+pub fn environments_from(v: std.json.Value) -> Vec<wb.Environment> {
+    let out = Vec.new<wb.Environment>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let env = wb.Environment { name: keys[i].clone() }
+            for h in wb.codec.envelope.headers_from(values[i]) { env.vars.push(wb.EnvVar { name: h.name.clone(), value: h.value.clone() }) }
+            out.push(env)
+        }
+    }
+    out
+}
+
+fn from_value(v: std.json.Value) -> Workbook {
+    let b = Workbook {}
+    if wb.codec.json.member(v, "log") is .Some(log) { return wb.codec.har.from_log(log) }
+    if wb.codec.json.member(v, "environments") is .Some(e) { b.environments = environments_from(e) }
+    let list = wb.codec.json.member(v, "requests")
+    if list.is_none() {
+        if wb.codec.json.member(v, "target").is_some() || wb.codec.json.member(v, "url").is_some() { add(mut b, v, 0) }
+        else if b.environments.is_empty() { b.problems.push(wb.Problem { line: 1, offset: 0, message: "no \"requests\", \"environments\" or HAR \"log\"" }) }
+        return b
+    }
+    if list is .Some(.List { items }) { for i in 0..items.len() { add(mut b, items[i], i) } }
+    else { b.problems.push(wb.Problem { line: 1, offset: 0, message: "\"requests\" is not a list" }) }
+    b
+}
+
+fn add(mut b: Workbook, v: std.json.Value, i: u64) {
+    match wb.codec.envelope.from_value(v) {
+        .Ok(e) => b.envelopes.push(e),
+        .Err(m) => b.problems.push(wb.Problem { line: 0, offset: 0, message: "request ${i + 1}: $m" }),
+    }
+}
+
+/// What a finished capture reader holds, with ids filled in.
+pub fn from_reader(r: wb.codec.capture.Reader) -> Workbook {
+    let b = Workbook { envelopes: r.envelopes.clone(), results: r.results.clone(), problems: r.problems.clone() }
+    // Missing or backward `seq` numbers mean that the capture lost or reordered traffic.
+    for g in wb.codec.capture.gaps(r.envelopes) {
+        b.problems.push(wb.Problem { line: 0, offset: 0, message: "the recorded sequence jumps from ${g.0} to ${g.1}" })
+    }
+    number(mut b)
+    b
+}

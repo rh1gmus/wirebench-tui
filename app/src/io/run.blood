@@ -1,0 +1,78 @@
+/// Drives the replay state machine with a real clock and real sockets.
+namespace wirebench.io.run
+
+pub struct Answer { item: u64, result: wb.ReplayResult }
+
+fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Hands one answer, if one came in time, to the queue. Returns it when it is final and will not be tried again.
+fn take(got: Result<Answer, std.sync.RecvTimeoutError>, mut queue: wb.engine.replay.Replay) -> Option<Answer> needs { std.sys.Clock } {
+    let .Ok(a) = got else { return .None }
+    queue.finish(a.item, a.result.clone(), now_ms())
+    if queue.results[a.item].is_some() { .Some(Answer { item: a.item, result: a.result.clone() }) } else { .None }
+}
+
+/// Who hears of each start and each final result while a replay runs.
+pub service Progress {
+    fn started(item: u64)
+    fn answered(item: u64, result: wb.ReplayResult)
+}
+
+/// For the command line, which reports once at the end.
+pub layer Silent: Progress {
+    fn started(_item: u64) {}
+    fn answered(_item: u64, _result: wb.ReplayResult) {}
+}
+
+/// Sends every envelope as `config` allows.
+/// Cancelling the surrounding task scope closes the open connections and returns early, with what was answered.
+pub fn replay(
+    es: Vec<wb.Envelope>, env: wb.Environment, config: wb.engine.replay.Config, timeout_ms: u64,
+) -> Vec<wb.ReplayResult> needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, Progress } {
+    let queue = wb.engine.replay.Replay.new(config, es)
+    // Resolved up front: a request with an unset variable is answered with that error and never sent.
+    let ready = Vec.new<wb.Envelope>()
+    let refused = Vec.new<str>()
+    for e in es {
+        match (try wb.codec.template.resolve(e, env)) {
+            .Ok(r) => { ready.push(r); refused.push("") }
+            .Err(err) => { ready.push(e.clone()); refused.push(err.message()) }
+        }
+    }
+    let answers = std.sync.Channel.unbounded<Answer>()
+    defer std.sync.Channel.release<Answer>(move answers)
+    scope {
+        let stop = std.tasks.scope_token()
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !stop.is_cancelled() {
+            let wait_ns: u64 = 0
+            let step = queue.next(now_ms())
+            match step {
+                .Finished => break,
+                .Start { item } => {
+                    Progress.started(item)
+                    if !refused[item].is_empty() {
+                        let r = wb.ReplayResult { envelope_id: ready[item].id.clone(), error: refused[item].clone() }
+                        queue.refuse(item, r)
+                        Progress.answered(item, r)
+                        continue
+                    }
+                    tasks.push_linear(fork {
+                        let _ = answers.try_send(Answer { item, result: wirebench.io.net.send(ready[item], timeout_ms) })
+                    })
+                }
+                .Wait { until } => {
+                    let now = now_ms()
+                    if until > now { wait_ns = (until - now) * 1_000_000 }
+                }
+                .Blocked => { wait_ns = 1_000_000_000 }
+            }
+            if wait_ns == 0 { continue }
+            if take(answers.recv_timeout(wait_ns), mut queue) is .Some(a) { Progress.answered(a.item, a.result) }
+        }
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks) { move t => t.join_ok() }
+    }
+    let out = Vec.new<wb.ReplayResult>()
+    for r in queue.results { if r is .Some(x) { out.push(x.clone()) } }
+    out
+}

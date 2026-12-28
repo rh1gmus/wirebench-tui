@@ -1,0 +1,94 @@
+namespace wb.codec.redact
+
+fn p() -> Policy {
+    let base = Policy.default()
+    base.json_paths.push("$.items[*].pin")
+    base.with_env(wb.Environment { name: "dev", vars: [
+        wb.EnvVar { name: "API_TOKEN", value: "tok-abcdef" },
+        wb.EnvVar { name: "BASE_URL", value: "http://localhost" },
+    ] })
+}
+
+test "secret headers are masked whole, in any case" {
+    let hs: Vec<wb.Header> = [
+        wb.Header { name: "AUTHORIZATION", value: "Bearer abcdefgh" },
+        wb.Header { name: "Cookie", value: "sid=1" },
+        wb.Header { name: "X-Api-Key", value: "k" },
+        wb.Header { name: "Accept", value: "application/json" },
+        wb.Header { name: "X-Näme", value: "é" },
+    ]
+    let m = mask_headers(hs, p())
+    for i in 0..3 { assert m[i].value == wb.MASK }
+    assert m[3].value == "application/json"
+    assert m[4].value == "é"
+}
+
+test "json keys are masked at any depth and paths only where they point" {
+    let body = r#"{"user":{"Password":"hunter2","n":1},"items":[{"pin":1234,"id":7}],"pin":9,"token":null}"#
+    assert mask_body(body, p()) == r#"{"user":{"Password":"[REDACTED]","n":1},"items":[{"pin":"[REDACTED]","id":7}],"pin":9,"token":null}"#
+}
+
+test "bearer tokens and environment secrets are masked in free text" {
+    assert mask_body("log: bearer abc.def-ghi done", p()) == "log: bearer [REDACTED] done"
+    assert mask_body("echo tok-abcdef!", p()) == "echo [REDACTED]!"
+    assert mask_body(r#"{"echo":"tok-abcdef"}"#, p()) == r#"{"echo":"[REDACTED]"}"#
+    assert mask_body("a basic idea", p()) == "a basic idea"
+}
+
+test "form bodies and urls are masked by name" {
+    assert mask_body("user=a&password=b&x=1", p()) == "user=a&password=[REDACTED]&x=1"
+    assert mask_url("https://bob:pw@h.example/p?api_key=1&q=2#f", p()) == "https://[REDACTED]@h.example/p?api_key=[REDACTED]&q=2#f"
+    assert mask_url("http://h/p@x", p()) == "http://h/p@x"
+}
+
+test "a clean body keeps its exact bytes" {
+    let body = "{ \"b\" : 1,\n \"a\" : [ 2 ] }"
+    assert mask_body(body, p()) == body
+}
+
+test "masking twice equals masking once" {
+    let samples: Vec<str> = [
+        r#"{"token":"x","deep":[{"secret":{"a":1}}],"t":"Bearer abcdefghij"}"#,
+        "password=1&token=2", "Bearer abcdefghij tok-abcdef", "{broken \"password\":\"x\"", "",
+    ]
+    for s in samples {
+        let once = mask_body(s, p())
+        assert mask_body(once, p()) == once
+        assert mask_url(mask_url(s, p()), p()) == mask_url(s, p())
+    }
+}
+
+test "an envelope is masked everywhere it can hold a secret" {
+    let e = wb.Envelope {
+        id: "1", target: "http://h/?token=abc", headers: [wb.Header { name: "Authorization", value: "Bearer zzzzzzzz" }],
+        body: r#"{"password":"p4ss"}"#,
+        meta: [wb.Header { name: "response.body", value: r#"{"access_token":"qqq"}"# },
+            wb.Header { name: "response.header.Set-Cookie", value: "sid=qqq" }],
+    }
+    let text = wb.codec.envelope.to_line(mask_envelope(e, p()))
+    for secret in ["abc", "zzzzzzzz", "p4ss", "qqq"] { assert !text.contains(secret) }
+}
+
+test "a binary body is labelled, not silently trusted" {
+    let e = wb.Envelope { id: "1", protocol: .Grpc, body: "CgNhYmM=", meta: [wb.Header { name: "encoding", value: "base64" }] }
+    let m = mask_envelope(e, p())
+    assert m.body == e.body
+    assert m.meta_value("redaction") == "opaque-body"
+}
+
+test "secrets inside a JSON string, camelCase names and signature headers are masked" {
+    let p = Policy.default()
+    let out = mask_body(r#"{"got":"{\"password\":\"pw-1\",\"n\":1}","accessToken":"pw-2","next":"http://h/?api_key=pw-3"}"#, p)
+    for secret in ["pw-1", "pw-2", "pw-3"] { assert !out.contains(secret) }
+    assert out.contains("\\\"n\\\":1") && mask_body(out, p) == out
+    let hs = mask_headers([wb.Header { name: "X-Hub-Signature-256", value: "sha256=ab" }, wb.Header { name: "Accept", value: "x" }], p)
+    assert hs[0].value == wb.MASK && hs[1].value == "x"
+}
+
+test "cut-off JSON and JSON lines are masked by name" {
+    let p = Policy.default()
+    assert mask_body("{\"password\": \"pw-1\", \"a\": 1", p) == "{\"password\": \"[REDACTED]\", \"a\": 1"
+    assert mask_body("{\"token\":\"pw-1", p) == "{\"token\":\"[REDACTED]\""
+    assert mask_body("{\"token\":\"a\\\"pw\"}\n{\"token\":42}\n", p) == "{\"token\":\"[REDACTED]\"}\n{\"token\":\"[REDACTED]\"}\n"
+    assert mask_body("say \"token\" twice", p) == "say \"token\" twice"
+}

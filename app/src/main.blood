@@ -1,0 +1,120 @@
+/// The command line. Reports go to standard output, everything else to standard error.
+namespace wirebench
+
+fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("wirebench-tui: $text") }
+
+fn complain_problems(path: str, ps: Vec<wb.Problem>) needs { std.sys.Stdio } {
+    for i in 0..std.num.min(ps.len(), 20) {
+        let at = if ps[i].line > 0 { ":${ps[i].line}" } else { "" }
+        complain("$path$at: ${ps[i].message}")
+    }
+    if ps.len() > 20 { complain("$path: ${ps.len() - 20} more problems") }
+}
+
+/// The file, or nothing after saying why. Damaged records are reported and left out; the rest is used.
+fn open_book(path: str) -> Option<wb.codec.collection.Workbook> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let b = wirebench.io.files.load(path)?
+    complain_problems(path, b.problems)
+    if b.envelopes.is_empty() && b.results.is_empty() && b.environments.is_empty() && !b.problems.is_empty() { return .None }
+    .Some(b)
+}
+
+fn results_of(path: str) -> Option<Vec<wb.ReplayResult>> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(b) = open_book(path)? else { return .None }
+    if !b.results.is_empty() { return .Some(b.results.clone()) }
+    let out = Vec.new<wb.ReplayResult>()
+    for e in b.envelopes { if wb.codec.envelope.recorded_response(e) is .Some(r) { out.push(r.clone()) } }
+    if out.is_empty() { complain("$path: no saved responses in this file"); return .None }
+    .Some(out)
+}
+
+/// The report, and the exit status it implies.
+fn report(a: wb.cli.Args, rs: Vec<wb.ReplayResult>, cs: Vec<wb.engine.baseline.Comparison>, problems: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = match a.format {
+        .Junit => wb.report.junit(rs, cs),
+        .Json => if a.command == .Diff { wb.report.diff_json(cs) } else { wb.report.replay_json(rs, cs, problems) },
+        .Human => wb.report.human(rs, cs),
+    }
+    std.sys.Stdio.write_out(if text.ends_with("\n") { text } else { "$text\n" })?
+    wb.cli.exit_code(a, wb.report.failures(rs), wb.engine.baseline.has_drift(cs))
+}
+
+fn run(a: wb.cli.Args) -> u8
+    needs {
+        http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks,
+        std.sys.Fs, std.sys.Env, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup,
+    }
+    fails { std.sys.IoError, http.RouteConflict }
+{
+    match a.command {
+        .Help => { std.sys.Stdio.write_out(wb.cli.help())?; return 0 }
+        .Version => { std.sys.Stdio.write_out("wirebench-tui ${wb.VERSION}\n")?; return 0 }
+        .Diff => {
+            let .Some(base) = results_of(a.baseline)? else { return 1 }
+            let .Some(actual) = results_of(a.actual)? else { return 1 }
+            let p = wb.cli.policy(a, wb.Environment { name: "" })
+            return report(a, [], wb.engine.baseline.compare_all(base, actual, a.diff, p, false), 0)?
+        }
+        .Listen => {
+            wirebench.io.listen.serve(a.output, a.port, a.status, a.limit, wb.cli.policy(a, wb.Environment { name: "" }))?
+            return 0
+        }
+        _ => {}
+    }
+
+    let .Some(book) = open_book(a.input)? else { return 1 }
+    if !a.env_file.is_empty() {
+        let .Some(more) = open_book(a.env_file)? else { return 1 }
+        for e in more.environments { book.environments.push(e.clone()) }
+    }
+    let env = match wb.cli.pick_env(a, book.environments) { .Ok(e) => e, .Err(m) => { complain(m); return 1 } }
+    let policy = wb.cli.policy(a, env)
+
+    if a.command == .Redact {
+        let es = Vec.new<wb.Envelope>()
+        for e in book.envelopes { es.push(wb.codec.redact.mask_envelope(e, policy)) }
+        let rs = Vec.new<wb.ReplayResult>()
+        for r in book.results { rs.push(wb.codec.redact.mask_result(r, policy)) }
+        wirebench.io.files.write_atomic(a.output, "${wirebench.io.files.envelopes_text(es)}${wirebench.io.files.results_text(rs)}")?
+        std.sys.Stdio.eprintln("wrote ${es.len() + rs.len()} records to ${a.output}")
+        return 0
+    }
+
+    let base = Vec.new<wb.ReplayResult>()
+    if !a.baseline.is_empty() {
+        let .Some(b) = results_of(a.baseline)? else { return 1 }
+        base = b
+    }
+    if a.command == .Tui {
+        if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { complain("the workbench needs a terminal; use \"replay\" in scripts"); return 1 }
+        return wirebench.tui.host.launch(wb.tui.state.State.new(a.input, book, env, base), a.replay, a.timeout_ms)
+    }
+
+    let es = Vec.new<wb.Envelope>()
+    for e in book.envelopes { if wb.cli.matches(e, a.filter) { es.push(e.clone()) } }
+    if es.is_empty() { complain("no requests to send"); return 1 }
+    let masked = Vec.new<wb.ReplayResult>()
+    let answered = provide { wirebench.io.run.Silent } { wirebench.io.run.replay(es, env, a.replay, a.timeout_ms) }
+    for r in answered {
+        let m = wb.codec.redact.mask_result(r, policy)
+        if a.no_timing { m.latency_ms = 0 }
+        masked.push(m)
+    }
+    if !a.save.is_empty() { wirebench.io.files.write_atomic(a.save, wirebench.io.files.results_text(masked))? }
+    let cs: Vec<wb.engine.baseline.Comparison> = if a.baseline.is_empty() { [] } else { wb.engine.baseline.compare_all(base, masked, a.diff, policy, !a.filter.is_empty()) }
+    report(a, masked, cs, book.problems.len())?
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let a = match wb.cli.parse(std.os.args()) { .Ok(a) => a, .Err(m) => { complain("$m\nTry: wirebench-tui --help"); return 1 } }
+        try { run(a)? } catch {
+            std.sys.IoError { kind, path } => { complain("$path: ${kind.message()}"); 1u8 }
+            _ => { complain("the listener could not start"); 1u8 }
+        }
+    }
+}

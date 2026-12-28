@@ -1,0 +1,122 @@
+/// Envelopes and results as one JSON object per line, with a fixed key order.
+namespace wb.codec.envelope
+
+fn push_headers(mut out: str, hs: Vec<wb.Header>) {
+    // An array of pairs, because header names can repeat and their order matters.
+    out.push("[")
+    for i in 0..hs.len() {
+        if i > 0 { out.push(",") }
+        out.push("[${wb.codec.json.quote(hs[i].name)},${wb.codec.json.quote(hs[i].value)}]")
+    }
+    out.push("]")
+}
+
+fn push_meta(mut out: str, meta: Vec<wb.Header>) {
+    let order = Vec.new<u64>()
+    for i in 0..meta.len() { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> Ordering => match meta[a].name.cmp(meta[b].name) { .Equal => a.cmp(b), o => o } })
+    out.push("{")
+    let first = true
+    for i in order {
+        if !first { out.push(",") }
+        first = false
+        out.push("${wb.codec.json.quote(meta[i].name)}:${wb.codec.json.quote(meta[i].value)}")
+    }
+    out.push("}")
+}
+
+/// One line without its newline. Equal envelopes give equal text.
+pub fn to_line(e: wb.Envelope) -> str {
+    let out = "{\"id\":${wb.codec.json.quote(e.id)},\"timestamp\":${wb.codec.json.quote(e.timestamp)},\"protocol\":${wb.codec.json.quote(e.protocol.name())},\"target\":${wb.codec.json.quote(e.target)},\"headers\":"
+    push_headers(mut out, e.headers)
+    out.push(",\"body\":${wb.codec.json.quote(e.body)},\"meta\":")
+    push_meta(mut out, e.meta)
+    out.push("}")
+    out
+}
+
+pub fn result_to_line(r: wb.ReplayResult) -> str {
+    let out = "{\"envelope_id\":${wb.codec.json.quote(r.envelope_id)},\"status_code\":${r.status_code},\"latency_ms\":${r.latency_ms},\"headers\":"
+    push_headers(mut out, r.headers)
+    out.push(",\"body\":${wb.codec.json.quote(r.body)},\"error\":${wb.codec.json.quote(r.error)}}")
+    out
+}
+
+/// Headers as `[["a","b"]]`, `[{"name":"a","value":"b"}]` or `{"a":"b"}`.
+pub fn headers_from(v: std.json.Value) -> Vec<wb.Header> {
+    let out = Vec.new<wb.Header>()
+    match v {
+        .List { items } => for i in 0..items.len() {
+            if items[i] is .List { items: pair } {
+                if pair.len() == 2 {
+                    out.push(wb.Header { name: wb.codec.json.text_of(pair[0]), value: wb.codec.json.text_of(pair[1]) })
+                }
+            } else {
+                let name = wb.codec.json.text_member(items[i], "name")
+                if !name.is_empty() { out.push(wb.Header { name, value: wb.codec.json.text_member(items[i], "value") }) }
+            }
+        },
+        .Object { keys, values } => for i in 0..keys.len() {
+            out.push(wb.Header { name: keys[i].clone(), value: value_text(values[i]) })
+        },
+        _ => {}
+    }
+    out
+}
+
+/// A scalar as itself; an object or array as compact JSON.
+pub fn value_text(v: std.json.Value) -> str {
+    match v { .List { .. } | .Object { .. } => wb.codec.json.compact(v), .Null => "", _ => wb.codec.json.text_of(v) }
+}
+
+fn part(v: std.json.Value, key: str) -> Vec<wb.Header> {
+    match wb.codec.json.member(v, key) { .Some(m) => headers_from(m), .None => [] }
+}
+
+/// The error text says what is wrong with the record.
+pub fn from_value(v: std.json.Value) -> Result<wb.Envelope, str> {
+    if !(v is .Object { .. }) { return .Err("not a JSON object") }
+    let target = wb.codec.json.text_member(v, "target")
+    if target.is_empty() { target = wb.codec.json.text_member(v, "url") }
+    if target.is_empty() { return .Err("no \"target\"") }
+    let name = wb.codec.json.text_member(v, "protocol")
+    let protocol: wb.Protocol = if name.is_empty() { .Http } else {
+        match wb.Protocol.parse(wb.lower(name)) { .Some(p) => p, .None => return .Err("unknown protocol \"$name\"") }
+    }
+    let meta = part(v, "meta")
+    for key in ["name", "method", "seq"] {
+        let given = wb.codec.json.text_member(v, key)
+        if !given.is_empty() { wb.set_header(mut meta, key, given) }
+    }
+    let body = match wb.codec.json.member(v, "body") { .Some(b) => value_text(b), .None => "" }
+    .Ok(wb.Envelope {
+        id: wb.codec.json.text_member(v, "id"), timestamp: wb.codec.json.text_member(v, "timestamp"),
+        protocol, target, headers: part(v, "headers"), body, meta,
+    })
+}
+
+pub fn result_from_value(v: std.json.Value) -> Result<wb.ReplayResult, str> {
+    let id = wb.codec.json.text_member(v, "envelope_id")
+    if id.is_empty() { return .Err("no \"envelope_id\"") }
+    .Ok(wb.ReplayResult {
+        envelope_id: id, status_code: wb.codec.json.u64_member(v, "status_code"),
+        latency_ms: wb.codec.json.u64_member(v, "latency_ms"), headers: part(v, "headers"),
+        body: match wb.codec.json.member(v, "body") { .Some(b) => value_text(b), .None => "" },
+        error: wb.codec.json.text_member(v, "error"),
+    })
+}
+
+/// The response recorded with a capture, if there is one: what a first replay is compared with.
+pub fn recorded_response(e: wb.Envelope) -> Option<wb.ReplayResult> {
+    let status = e.meta_value("response.status")
+    if status.is_empty() { return .None }
+    let headers = Vec.new<wb.Header>()
+    for m in e.meta {
+        if m.name.starts_with("response.header.") {
+            headers.push(wb.Header { name: m.name[16..m.name.len()].clone(), value: m.value.clone() })
+        }
+    }
+    .Some(wb.ReplayResult {
+        envelope_id: e.id.clone(), status_code: std.num.parse_u64(status) ?? 0, headers, body: e.meta_value("response.body"),
+    })
+}

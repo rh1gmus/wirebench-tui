@@ -1,0 +1,55 @@
+/// The webhook receiver: 127.0.0.1 only, every request becomes one masked line of a capture file.
+namespace wirebench.io.listen
+
+pub const MAX_BODY: u64 = 8 * 1024 * 1024
+
+/// Answers every method and path. `seen` counts what was written.
+layer Recorder(path: str, port: u64, status: u16, policy: wb.codec.redact.Policy, seen: Shared<Atomic<u64>>): http.App
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+        let n = Shared.with<Atomic<u64>, u64>(seen, { a => a.fetch_add(1, .AcqRel) })
+        let e = wb.Envelope { id: "hook-$ms-${n + 1}", timestamp: "$ms", protocol: .Webhook, meta: [wb.Header { name: "method", value: req.method().name() }] }
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        let path_text = std.text.from_utf8_slice(req.path()) ?? "/"
+        e.target = "http://127.0.0.1:$port$path_text${if query.is_empty() { "" } else { "?$query" }}"
+        let lines = std.text.from_utf8_slice(req.rx.view_span(req.head.headers)) ?? ""
+        for line in lines.split("\r\n") {
+            let colon = line.find(":") ?? continue
+            e.headers.push(wb.Header { name: line[0..colon].clone(), value: line[colon + 1..line.len()].trim().clone() })
+        }
+        e.body = wirebench.io.net.body_text(req.body_bytes())
+        let masked = wb.codec.redact.mask_envelope(e, policy)
+        try {
+            wirebench.io.files.append_line(path, wb.codec.envelope.to_line(masked))?
+            std.sys.Stdio.eprintln("${req.method().name()} ${masked.target} · ${e.body.len()} bytes")
+            http.Response.empty(status)
+        } catch { err => {
+            // The sender must not believe the webhook was kept.
+            std.sys.Stdio.eprintln("wirebench-tui: ${wirebench.io.files.why(err)}")
+            http.Response.text(500, "not recorded\n")
+        } }
+    }
+}
+
+pub fn serve(path: str, port: u64, status: u64, limit: u64, policy: wb.codec.redact.Policy)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict }
+{
+    let seen = Shared.new_atomic<u64>(0)
+    defer Shared.release_atomic(move seen)
+    let listener = http.listen(port.to_u16())?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("listening on http://127.0.0.1:$port, writing to $path (Ctrl-C stops)")
+    provide { Recorder(path, port, status.to_u16(), policy, seen) } {
+        let options = http.ServeOptions { config: http.Config { max_body: MAX_BODY }, tick_ms: .Some(50) }
+        http.serve_on_signals(listener, signals, options, { _ =>
+            let n = Shared.with<Atomic<u64>, u64>(seen, { a => a.load(.Acquire) })
+            if limit > 0 && n >= limit { .Stop } else { .Continue }
+        })?
+    }
+}

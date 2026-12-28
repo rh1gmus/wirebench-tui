@@ -1,0 +1,106 @@
+/// Strict `{{NAME}}` interpolation. A missing name is an error, never an empty string.
+namespace wb.codec.template
+
+@derive(Eq, Show)
+pub enum TemplateError {
+    MissingKey { name: str, at: u64 },
+    Unclosed { at: u64 },
+    BadName { name: str, at: u64 },
+}
+
+pub fn TemplateError.message(e: TemplateError) -> str {
+    match e {
+        .MissingKey { name, at } => "variable {{$name}} is not set (at byte $at)",
+        .Unclosed { at } => "'{{' at byte $at is never closed",
+        .BadName { name, at } => "'$name' at byte $at is not a variable name",
+    }
+}
+
+fn is_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn lookup(env: wb.Environment, name: str) -> Option<str> {
+    for v in env.vars { if v.name == name { return .Some(v.value.clone()) } }
+    .None
+}
+
+/// Replaces each `{{NAME}}` once. Values are inserted as they are and not expanded again.
+pub fn interpolate(text: str, env: wb.Environment) -> str fails { TemplateError } {
+    let out = ""
+    let from: u64 = 0
+    while true {
+        let open = text.find_from("{{", from) ?? text.len()
+        out.push(text[from..open])
+        if open == text.len() { break }
+        let close = text.find_from("}}", open + 2) ?? fail TemplateError.Unclosed { at: open }
+        let name = text[open + 2..close].trim()
+        if !is_name(name) { fail TemplateError.BadName { name, at: open } }
+        let value = lookup(env, name) ?? fail TemplateError.MissingKey { name, at: open }
+        out.push(value)
+        from = close + 2
+    }
+    out
+}
+
+/// JSON objects nest braces, so only `{{NAME}}` counts as a template in a body; other `{{` stays as written.
+pub fn interpolate_body(text: str, env: wb.Environment) -> str fails { TemplateError } {
+    let out = ""
+    let from: u64 = 0
+    while true {
+        let open = text.find_from("{{", from) ?? text.len()
+        out.push(text[from..open])
+        if open == text.len() { break }
+        let close = text.find_from("}}", open + 2) ?? text.len()
+        let name = text[open + 2..close].trim()
+        if close == text.len() || !is_name(name) {
+            out.push("{")
+            from = open + 1
+            continue
+        }
+        out.push(lookup(env, name) ?? fail TemplateError.MissingKey { name, at: open })
+        from = close + 2
+    }
+    out
+}
+
+pub fn names_in(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let from: u64 = 0
+    while true {
+        let open = text.find_from("{{", from) ?? break
+        let close = text.find_from("}}", open + 2) ?? break
+        let name = text[open + 2..close].trim()
+        if is_name(name) {
+            if !out.contains(name) { out.push(name) }
+            from = close + 2
+        } else { from = open + 1 }
+    }
+    out
+}
+
+/// The variables a request uses, in the order they appear.
+pub fn names_used(e: wb.Envelope) -> Vec<str> {
+    let all = e.target.clone()
+    for h in e.headers { all.push(" "); all.push(h.value) }
+    all.push(" ")
+    all.push(e.body)
+    names_in(all)
+}
+
+/// The request with every variable filled in. A base64 body is binary, so it is left alone.
+pub fn resolve(e: wb.Envelope, env: wb.Environment) -> wb.Envelope fails { TemplateError } {
+    let out = e.clone()
+    out.target = interpolate(e.target, env)?
+    let headers = Vec.new<wb.Header>()
+    for h in e.headers { headers.push(wb.Header { name: h.name.clone(), value: interpolate(h.value, env)? }) }
+    out.headers = headers
+    if e.meta_value("encoding") != "base64" { out.body = interpolate_body(e.body, env)? }
+    out
+}

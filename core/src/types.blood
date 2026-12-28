@@ -1,0 +1,117 @@
+/// Domain types shared by the codec, the engine and the TUI. Pure data.
+namespace wb
+
+pub const VERSION: str = "0.1.0"
+/// What a masked secret looks like everywhere: on screen, in reports and in exports.
+pub const MASK: str = "[REDACTED]"
+
+@derive(Copy, Eq, Show)
+pub enum Protocol { Http, Grpc, JsonRpc, Webhook }
+
+pub fn Protocol.name(p: Protocol) -> str {
+    match p { .Http => "http", .Grpc => "grpc", .JsonRpc => "jsonrpc", .Webhook => "webhook" }
+}
+
+pub fn Protocol.parse(s: str) -> Option<Protocol> {
+    if s == "http" { return .Some(.Http) }
+    if s == "grpc" { return .Some(.Grpc) }
+    if s == "jsonrpc" { return .Some(.JsonRpc) }
+    if s == "webhook" { return .Some(.Webhook) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Header { name: str, value: str }
+
+/// One captured or saved request. `target` is the URL (or `host:port/Service/Method` for gRPC).
+/// `meta` holds everything else worth keeping: `name`, `method`, `seq`, `encoding`, `status`.
+@derive(Eq, Show)
+pub struct Envelope {
+    id: str,
+    timestamp: str = "",
+    protocol: Protocol = .Http,
+    target: str = "",
+    headers: Vec<Header> = [],
+    body: str = "",
+    meta: Vec<Header> = [],
+}
+
+/// What came back from one replay. `status_code` 0 with a non-empty `error` means nothing came back.
+@derive(Eq, Show)
+pub struct ReplayResult {
+    envelope_id: str,
+    status_code: u64 = 0,
+    latency_ms: u64 = 0,
+    headers: Vec<Header> = [],
+    body: str = "",
+    error: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub enum HunkKind { Added, Removed, Changed, Context }
+
+/// One difference. For JSON bodies `path` is a JSON path; for text it is a line number.
+@derive(Eq, Show)
+pub struct Hunk { kind: HunkKind, path: str, before: str = "", after: str = "" }
+
+@derive(Eq, Show)
+pub struct DiffReport {
+    matched: bool = true,
+    status_before: u64 = 0,
+    status_after: u64 = 0,
+    header_changes: Vec<Hunk> = [],
+    body_hunks: Vec<Hunk> = [],
+    ignored_paths: Vec<str> = [],
+}
+
+@derive(Eq, Show)
+pub struct EnvVar { name: str, value: str }
+
+@derive(Eq, Show)
+pub struct Environment { name: str, vars: Vec<EnvVar> = [] }
+
+/// A problem in a file, with where it starts. `offset` is a byte offset.
+@derive(Eq, Show)
+pub struct Problem { line: u64, offset: u64, message: str }
+
+pub fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// The first value under `name`, ignoring case.
+pub fn find_header(hs: Vec<Header>, name: str) -> Option<str> {
+    let want = lower(name)
+    for h in hs { if lower(h.name) == want { return .Some(h.value.clone()) } }
+    .None
+}
+
+pub fn Envelope.meta_value(e: Envelope, name: str) -> str { find_header(e.meta, name) ?? "" }
+
+pub fn set_header(mut hs: Vec<Header>, name: str, value: str) {
+    let want = lower(name)
+    for h in mut hs {
+        if lower(h.name) == want { h.value = value.clone(); return }
+    }
+    hs.push(Header { name: name.clone(), value: value.clone() })
+}
+
+/// The method to send: the one recorded, or what the protocol implies.
+pub fn Envelope.method(e: Envelope) -> str {
+    let m = e.meta_value("method")
+    if !m.is_empty() { return m }
+    match e.protocol {
+        .Http => if e.body.is_empty() { "GET" } else { "POST" },
+        _ => "POST",
+    }
+}
+
+/// What to call it on screen: its name, else its target.
+pub fn Envelope.label(e: Envelope) -> str {
+    let n = e.meta_value("name")
+    if n.is_empty() { e.target.clone() } else { n }
+}

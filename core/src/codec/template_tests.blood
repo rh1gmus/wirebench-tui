@@ -1,0 +1,45 @@
+namespace wb.codec.template
+
+fn env() -> wb.Environment {
+    wb.Environment { name: "dev", vars: [
+        wb.EnvVar { name: "BASE_URL", value: "http://localhost:8080" },
+        wb.EnvVar { name: "TOKEN", value: "{{BASE_URL}}" },
+    ] }
+}
+
+test "variables are filled in, with or without spaces" {
+    assert interpolate("{{BASE_URL}}/a/{{ BASE_URL }}", env())? == "http://localhost:8080/a/http://localhost:8080"
+    assert interpolate("no templates é", env())? == "no templates é"
+}
+
+test "a missing variable is an error that names it" {
+    let got = try { interpolate("x{{NOPE}}", env())? } catch { TemplateError.MissingKey { name, at } => "$name@$at", _ => "other" }
+    assert got == "NOPE@1"
+}
+
+test "unclosed and malformed templates are errors" {
+    assert (try interpolate("a{{B", env())) == .Err(TemplateError.Unclosed { at: 1 })
+    assert (try interpolate("{{}}", env())) == .Err(TemplateError.BadName { name: "", at: 0 })
+}
+
+test "a value is never expanded again" {
+    assert interpolate("{{TOKEN}}", env())? == "{{BASE_URL}}"
+}
+
+test "nested json braces in a body are not templates" {
+    let body = r#"{"a":{"b":{{TOKEN}}},"c":{"d":{}}}"#
+    assert interpolate_body(r#"{"a":{"b":{"c":1}}}"#, env())? == r#"{"a":{"b":{"c":1}}}"#
+    assert interpolate_body(body, env())? == r#"{"a":{"b":{{BASE_URL}}},"c":{"d":{}}}"#
+    assert (try interpolate_body("{{NOPE}}", env())).is_err()
+}
+
+test "resolve fills target, headers and body but not binary bodies" {
+    let e = wb.Envelope { id: "1", target: "{{BASE_URL}}/x", headers: [wb.Header { name: "A", value: "{{TOKEN}}" }], body: "{{BASE_URL}}" }
+    let r = resolve(e, env())?
+    assert r.target == "http://localhost:8080/x"
+    assert r.headers[0].value == "{{BASE_URL}}"
+    assert r.body == "http://localhost:8080"
+    e.meta = [wb.Header { name: "encoding", value: "base64" }]
+    assert resolve(e, env())?.body == "{{BASE_URL}}"
+    assert names_used(e) .view_of() == ["BASE_URL", "TOKEN"]
+}

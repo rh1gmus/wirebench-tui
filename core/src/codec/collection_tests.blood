@@ -1,0 +1,75 @@
+namespace wb.codec.collection
+
+const HTTP: str = "@BASE_URL = http://h\n@TOKEN=t0p-secret\n\n### list\nGET {{BASE_URL}}/users HTTP/1.1\nAccept: application/json\n# note\n\n### \n# @name create\nPOST {{BASE_URL}}/users\r\nContent-Type: application/json\n\n{\"a\":1}\n\n{\"b\":2}\n\n### rpc\nJSONRPC {{BASE_URL}}/rpc\n\n{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"id\":1}\n### g\nGRPC h:1/p.S/M\n\nCgNhYmM=\n"
+
+test "an http file gives requests, names and variables" {
+    let b = load("a.http", HTTP)
+    assert b.problems.is_empty()
+    assert b.envelopes.len() == 4
+    assert b.envelopes[0].id == "list" && b.envelopes[0].target == "{{BASE_URL}}/users"
+    assert b.envelopes[0].headers.len() == 1
+    assert b.envelopes[1].id == "create" && b.envelopes[1].body == "{\"a\":1}\n\n{\"b\":2}"
+    assert b.envelopes[2].protocol == .JsonRpc
+    assert b.envelopes[3].protocol == .Grpc && b.envelopes[3].meta_value("encoding") == "base64"
+    assert b.environments[0].vars.len() == 2 && b.environments[0].vars[1].value == "t0p-secret"
+}
+
+test "a bad http file reports lines" {
+    let b = load("a.http", "### x\nFETCH http://h\n### y\nGET http://h\nnocolon\n")
+    assert b.problems.len() == 2 && b.problems[0].line == 2 && b.problems[1].line == 5
+    assert b.envelopes.len() == 1
+}
+
+test "json and yaml collections mean the same" {
+    let j = load("c.json", r#"{"requests":[{"name":"a","url":"http://h","headers":{"X":"1"},"body":{"n":1}},{"name":"b"}],"environments":{"dev":{"K":"v"}}}"#)
+    let y = load("c.yaml", "requests:\n  - name: a\n    url: http://h\n    headers:\n      X: \"1\"\n    body: {n: 1}\n  - name: b\nenvironments:\n  dev:\n    K: v\n")
+    assert j.envelopes == y.envelopes
+    assert j.environments == y.environments
+    assert j.envelopes[0].body == r#"{"n":1}"#
+    assert j.problems.len() == 1 && y.problems.len() == 1
+}
+
+test "a har file keeps the recorded response" {
+    let b = load("x.har", r#"{"log":{"entries":[{"startedDateTime":"t","request":{"method":"GET","url":"http://h","headers":[{"name":":method","value":"GET"},{"name":"A","value":"b"}]},"response":{"status":201,"headers":[{"name":"E","value":"f"}],"content":{"text":"hi"}}},{}]}}"#)
+    assert b.envelopes.len() == 1 && b.problems.len() == 1
+    assert b.envelopes[0].headers.len() == 1
+    let r = wb.codec.envelope.recorded_response(b.envelopes[0])
+    assert r is .Some(x) && x.status_code == 201 && x.body == "hi" && x.headers[0].name == "E"
+}
+
+test "repeated ids are made distinct" {
+    let b = load("a.jsonl", "{\"id\":\"a\",\"target\":\"x\"}\n{\"id\":\"a\",\"target\":\"x\"}\n{\"target\":\"x\"}\n")
+    assert b.envelopes[0].id == "a" && b.envelopes[1].id == "a#2" && b.envelopes[2].id == "line-3"
+}
+
+test "formats are recognised by content when the name does not say" {
+    assert detect("capture.log", "{\"id\":\"a\",\"target\":\"x\"}\n") == .Jsonl
+    assert detect("c", "{\n\"requests\":[]}") == .Json
+    assert detect("c", "GET http://h") == .HttpFile
+}
+
+test "damaged files of every format never trap" (seed: u64) {
+    let x = seed + 1
+    let har = r#"{"log":{"entries":[{"request":{"method":"GET","url":"http://h"},"response":{"status":1}}]}}"#
+    let yml = "a: &x [1, *x]\nrequests:\n  - {url: h, body: \"é\"}\n"
+    for _ in 0..60 {
+        for (name, text) in [("a.http", HTTP.clone()), ("a.har", har.clone()), ("a.yaml", yml.clone())] {
+            let bytes = std.bytes.of_str(text)
+            for _ in 0..3 {
+                x = (x * 48271) % 2147483647
+                let at = x % bytes.len()
+                bytes[at] = (32 + x / 7 % 95).to_u8()
+            }
+            let damaged = std.text.from_utf8(bytes) ?? continue
+            let b = load(name, damaged)
+            assert b.envelopes.len() + b.problems.len() + b.environments.len() < 1000
+        }
+    }
+}
+
+test "a gap in the recorded sequence is reported, and an HTTP/2 request line is remembered" {
+    let b = load("a.jsonl", "{\"id\":\"a\",\"target\":\"x\",\"meta\":{\"seq\":\"1\"}}\n{\"id\":\"b\",\"target\":\"x\",\"meta\":{\"seq\":\"4\"}}\n")
+    assert b.envelopes.len() == 2 && b.problems.len() == 1 && b.problems[0].message.contains("from 1 to 4")
+    let h = load("a.http", "GET http://h/x HTTP/2\n")
+    assert h.envelopes[0].target == "http://h/x" && h.envelopes[0].meta_value("http_version") == "2"
+}

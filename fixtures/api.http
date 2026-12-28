@@ -1,0 +1,31 @@
+# Needs tests/mock.py running: python3 tests/mock.py 8099 8098
+# Every credential in these files is made up.
+@BASE_URL = http://127.0.0.1:8099
+@GRPC_HOST = 127.0.0.1:8098
+@API_TOKEN = tok-fixture-123456
+
+### list users
+GET {{BASE_URL}}/users?api_key=fixture-key-1
+Authorization: Bearer {{API_TOKEN}}
+Accept: application/json
+
+### create user
+POST {{BASE_URL}}/users
+Content-Type: application/json
+Authorization: Bearer {{API_TOKEN}}
+
+{"name": "Zoë 日本", "password": "fixture-hunter2", "role": "admin"}
+
+### missing page
+GET {{BASE_URL}}/nope
+
+### add numbers
+JSONRPC {{BASE_URL}}/rpc
+
+{"jsonrpc": "2.0", "id": 1, "method": "add", "params": [2, 3]}
+
+### echo over grpc
+GRPC {{GRPC_HOST}}/echo.Echo/Say
+authorization: Bearer {{API_TOKEN}}
+
+CgVoZWxsbw==

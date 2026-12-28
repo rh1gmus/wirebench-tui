@@ -1,0 +1,186 @@
+/// Response comparison: structural for JSON, line by line for everything else.
+/// Both sides are masked first, so a report can never hold a secret and a rotated token is not drift.
+namespace wb.codec.diff
+
+@derive(Eq, Show)
+pub struct Options {
+    /// JSON paths to skip, with `*` for any key or index: `$.meta.generated_at`, `$.items[*].etag`.
+    ignore_paths: Vec<str> = [],
+    /// Headers to skip on top of the ones that change on every response.
+    ignore_headers: Vec<str> = [],
+}
+
+/// These change between two identical responses, or only restate the body's length or framing.
+const VOLATILE_HEADERS: [str; 13] = [
+    "date", "age", "expires", "last-modified", "x-request-id", "x-correlation-id", "x-trace-id", "server-timing",
+    "x-response-time", "content-length", "transfer-encoding", "connection", "keep-alive",
+]
+
+/// Above this many line pairs the exact alignment costs too much, and the changed middle becomes one block.
+const MAX_CELLS: u64 = 4_000_000
+
+fn path_text(at: Vec<str>) -> str {
+    let out = "$"
+    for s in at { if s.starts_with("[") { out.push(s) } else { out.push("."); out.push(s) } }
+    out
+}
+
+fn ignored(at: Vec<str>, pats: Vec<Vec<str>>) -> bool {
+    let bare = Vec.new<str>()
+    for s in at { bare.push(if s.starts_with("[") { s[1..s.len() - 1].clone() } else { s.clone() }) }
+    for p in pats { if wb.codec.redact.path_matches(p, bare) { return true } }
+    false
+}
+
+struct Walk { hunks: Vec<wb.Hunk> = [], ignored: Vec<str> = [] }
+
+fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Number { value: x }, .Number { value: y }) => wb.codec.json.same_number(x.text, y.text),
+        _ => wb.codec.json.canonical(a) == wb.codec.json.canonical(b),
+    }
+}
+
+fn index_of(keys: buf<str>, key: str) -> Option<u64> {
+    let i = keys.len()
+    while i > 0 { i -= 1; if keys[i] == key { return .Some(i) } }
+    .None
+}
+
+fn note(mut w: Walk, at: Vec<str>, pats: Vec<Vec<str>>, kind: wb.HunkKind, move before: str, move after: str) {
+    let path = path_text(at)
+    if ignored(at, pats) {
+        if !w.ignored.contains(path) { w.ignored.push(path) }
+    } else { w.hunks.push(wb.Hunk { kind, path, before, after }) }
+}
+
+fn walk(a: std.json.Value, b: std.json.Value, pats: Vec<Vec<str>>, mut at: Vec<str>, mut w: Walk) {
+    if ignored(at, pats) {
+        if !same(a, b) { note(mut w, at, pats, .Changed, "", "") }
+        return
+    }
+    match (a, b) {
+        (.Object { keys: ka, values: va }, .Object { keys: kb, values: vb }) => {
+            for i in 0..ka.len() {
+                if index_of(ka, ka[i]) != Option.Some(i) { continue }
+                at.push(ka[i].clone())
+                match index_of(kb, ka[i]) {
+                    .Some(j) => walk(va[i], vb[j], pats, mut at, mut w),
+                    .None => note(mut w, at, pats, .Removed, wb.codec.json.compact(va[i]), ""),
+                }
+                at.truncate(at.len() - 1)
+            }
+            for j in 0..kb.len() {
+                if index_of(kb, kb[j]) != Option.Some(j) || index_of(ka, kb[j]).is_some() { continue }
+                at.push(kb[j].clone())
+                note(mut w, at, pats, .Added, "", wb.codec.json.compact(vb[j]))
+                at.truncate(at.len() - 1)
+            }
+        }
+        (.List { items: ia }, .List { items: ib }) => {
+            for i in 0..std.num.max(ia.len(), ib.len()) {
+                at.push("[$i]")
+                if i >= ib.len() { note(mut w, at, pats, .Removed, wb.codec.json.compact(ia[i]), "") }
+                else if i >= ia.len() { note(mut w, at, pats, .Added, "", wb.codec.json.compact(ib[i])) }
+                else { walk(ia[i], ib[i], pats, mut at, mut w) }
+                at.truncate(at.len() - 1)
+            }
+        }
+        _ => if !same(a, b) {
+            note(mut w, at, pats, .Changed, wb.codec.json.compact(a), wb.codec.json.compact(b))
+        },
+    }
+}
+
+/// The lines to remove and add, in order. `path` is the line number in the file that the line belongs to.
+pub fn line_hunks(a: str, b: str) -> Vec<wb.Hunk> {
+    let out = Vec.new<wb.Hunk>()
+    if a == b { return out }
+    let x = if a.is_empty() { Vec.new<str>() } else { a.split("\n") }
+    let y = if b.is_empty() { Vec.new<str>() } else { b.split("\n") }
+    let head: u64 = 0
+    while head < x.len() && head < y.len() && x[head] == y[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < x.len() - head && tail < y.len() - head && x[x.len() - 1 - tail] == y[y.len() - 1 - tail] { tail += 1 }
+    let n = x.len() - head - tail
+    let m = y.len() - head - tail
+    let i: u64 = 0
+    let j: u64 = 0
+    if n > 0 && m > 0 && n <= MAX_CELLS / m {
+        // Longest common subsequence, filled from the end so that the walk below runs forwards.
+        let w = m + 1
+        let lcs = Vec.filled<u32>((n + 1) * w, 0u32)
+        let r = n
+        while r > 0 {
+            r -= 1
+            let c = m
+            while c > 0 {
+                c -= 1
+                lcs[r * w + c] = if x[head + r] == y[head + c] { lcs[(r + 1) * w + c + 1] + 1 }
+                    else { std.num.max(lcs[(r + 1) * w + c], lcs[r * w + c + 1]) }
+            }
+        }
+        while i < n && j < m {
+            if x[head + i] == y[head + j] { i += 1; j += 1 }
+            else if lcs[(i + 1) * w + j] >= lcs[i * w + j + 1] {
+                out.push(wb.Hunk { kind: .Removed, path: "${head + i + 1}", before: x[head + i].clone() })
+                i += 1
+            } else {
+                out.push(wb.Hunk { kind: .Added, path: "${head + j + 1}", after: y[head + j].clone() })
+                j += 1
+            }
+        }
+    }
+    while i < n { out.push(wb.Hunk { kind: .Removed, path: "${head + i + 1}", before: x[head + i].clone() }); i += 1 }
+    while j < m { out.push(wb.Hunk { kind: .Added, path: "${head + j + 1}", after: y[head + j].clone() }); j += 1 }
+    out
+}
+
+fn header_hunks(a: Vec<wb.Header>, b: Vec<wb.Header>, o: Options, mut skipped: Vec<str>) -> Vec<wb.Hunk> {
+    let out = Vec.new<wb.Hunk>()
+    let names = Vec.new<str>()
+    for h in a { let n = wb.lower(h.name); if !names.contains(n) { names.push(n) } }
+    for h in b { let n = wb.lower(h.name); if !names.contains(n) { names.push(n) } }
+    names.sort()
+    for n in names {
+        let before = joined(a, n)
+        let after = joined(b, n)
+        if before == after { continue }
+        let skip = false
+        for v in VOLATILE_HEADERS { if v == n { skip = true } }
+        for i in o.ignore_headers { if wb.lower(i) == n { skip = true } }
+        if skip { skipped.push("header:$n"); continue }
+        let kind: wb.HunkKind = if before.is_none() { .Added } else if after.is_none() { .Removed } else { .Changed }
+        out.push(wb.Hunk { kind, path: n.clone(), before: before ?? "", after: after ?? "" })
+    }
+    out
+}
+
+fn joined(hs: Vec<wb.Header>, name: str) -> Option<str> {
+    let found = Vec.new<str>()
+    for h in hs { if wb.lower(h.name) == name { found.push(h.value.clone()) } }
+    if found.is_empty() { .None } else { .Some(std.text.join(found, ", ")) }
+}
+
+pub fn compare(before: wb.ReplayResult, after: wb.ReplayResult, o: Options, p: wb.codec.redact.Policy) -> wb.DiffReport {
+    let a = wb.codec.redact.mask_result(before, p)
+    let b = wb.codec.redact.mask_result(after, p)
+    let r = wb.DiffReport { status_before: a.status_code, status_after: b.status_code }
+    r.header_changes = header_hunks(a.headers, b.headers, o, mut r.ignored_paths)
+    let ja = wb.codec.json.parse_body(a.body)
+    let jb = wb.codec.json.parse_body(b.body)
+    if ja is .Some(x) && jb is .Some(y) {
+        let pats = Vec.new<Vec<str>>()
+        for path in o.ignore_paths { pats.push(wb.codec.redact.path_steps(path)) }
+        let w = Walk {}
+        let at = Vec.new<str>()
+        walk(x, y, pats, mut at, mut w)
+        r.body_hunks = w.hunks.clone()
+        for s in w.ignored { r.ignored_paths.push(s.clone()) }
+    } else { r.body_hunks = line_hunks(a.body, b.body) }
+    if a.error != b.error {
+        r.body_hunks.push(wb.Hunk { kind: .Changed, path: "error", before: a.error.clone(), after: b.error.clone() })
+    }
+    r.matched = r.status_before == r.status_after && r.header_changes.is_empty() && r.body_hunks.is_empty()
+    r
+}

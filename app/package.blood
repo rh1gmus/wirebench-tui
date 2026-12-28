@@ -1,0 +1,12 @@
+Package {
+    name: "wirebench"
+    version: "0.1.0"
+    entry: "wirebench.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "wb", caps: [] }
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

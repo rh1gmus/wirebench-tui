@@ -1,0 +1,75 @@
+namespace wb.codec.diff
+
+fn res(body: str) -> wb.ReplayResult { wb.ReplayResult { envelope_id: "1", status_code: 200, body: body.clone() } }
+fn cmp(a: str, b: str, o: Options) -> wb.DiffReport { compare(res(a), res(b), o, wb.codec.redact.Policy.default()) }
+
+test "key order, spacing and number spelling are not differences" {
+    assert cmp(r#"{"a":1,"b":[1.0,{"x":null}]}"#, r#"{ "b": [1, {"x": null}], "a": 1e0 }"#, .{}).matched
+}
+
+test "nested changes carry their json path" {
+    let d = cmp(r#"{"a":{"b":[1,2,3]},"gone":true}"#, r#"{"a":{"b":[1,5]},"new":"x"}"#, .{})
+    assert !d.matched
+    let text = ""
+    for h in d.body_hunks { text.push("${h.kind} ${h.path} ${h.before}>${h.after};") }
+    assert text == "HunkKind.Changed $$.a.b[1] 2>5;HunkKind.Removed $$.a.b[2] 3>;HunkKind.Removed $$.gone true>;HunkKind.Added $$.new >\"x\";"
+}
+
+test "ignored paths are left out but listed" {
+    let d = cmp(r#"{"at":1,"items":[{"etag":"a","v":1}]}"#, r#"{"at":2,"items":[{"etag":"b","v":1}]}"#, .{ ignore_paths: ["$.at", "$.items[*].etag"] })
+    assert d.matched
+    assert d.ignored_paths.view_of() == ["$.at", "$.items[0].etag"]
+}
+
+test "text falls back to lines" {
+    let d = cmp("one\ntwo\nthree", "one\n2\nthree\nfour", .{})
+    let text = ""
+    for h in d.body_hunks { text.push("${h.path}-${h.before}+${h.after};") }
+    assert text == "2-two+;2-+2;4-+four;"
+}
+
+test "status and headers count, volatile headers do not" {
+    let a = res("x")
+    let b = res("x")
+    a.headers = [wb.Header { name: "Date", value: "1" }, wb.Header { name: "ETag", value: "a" }]
+    b.headers = [wb.Header { name: "date", value: "2" }, wb.Header { name: "etag", value: "b" }]
+    let d = compare(a, b, .{}, wb.codec.redact.Policy.default())
+    assert d.header_changes.len() == 1 && d.header_changes[0].path == "etag"
+    assert compare(a, b, .{ ignore_headers: ["ETag"] }, wb.codec.redact.Policy.default()).matched
+    b.status_code = 500
+    assert !compare(a, b, .{ ignore_headers: ["ETag"] }, wb.codec.redact.Policy.default()).matched
+}
+
+test "a rotated secret is not drift and never shows" {
+    let d = cmp(r#"{"token":"aaa","n":1}"#, r#"{"token":"bbb","n":2}"#, .{})
+    assert d.body_hunks.len() == 1
+    assert d.body_hunks[0].path == "$.n"
+}
+
+test "large and unrelated text still finishes" {
+    let a = ""
+    let b = ""
+    for i in 0..3000 { a.push("a$i\n"); b.push("b$i\n") }
+    assert line_hunks(a, b).len() == 6000
+}
+
+test "applying line hunks rebuilds the new text" (seed: u64) {
+    let x = seed * 7919 + 1
+    let a = Vec.new<str>()
+    let b = Vec.new<str>()
+    for _ in 0..40 {
+        x = (x * 48271) % 2147483647
+        let w = "w${x % 5}"
+        if x % 3 != 0 { a.push(w.clone()) }
+        if x % 4 != 0 { b.push(w) }
+    }
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    for h in line_hunks(std.text.join(a, "\n"), std.text.join(b, "\n")) {
+        let line = std.num.parse_u64(h.path)? - 1
+        if h.kind == .Removed { while i < line { out.push(a[i].clone()); i += 1 }; i += 1 }
+        else { while out.len() < line { out.push(a[i].clone()); i += 1 }; out.push(h.after.clone()) }
+    }
+    while i < a.len() { out.push(a[i].clone()); i += 1 }
+    assert std.text.join(out, "\n") == std.text.join(b, "\n")
+}

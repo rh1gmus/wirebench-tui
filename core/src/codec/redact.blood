@@ -1,0 +1,313 @@
+/// Secret masking. Every export, snapshot, report and on-screen body goes through here.
+/// Masking twice gives the same result as masking once.
+namespace wb.codec.redact
+
+@derive(Eq, Show)
+pub struct Policy {
+    /// Header names, any case.
+    headers: Vec<str> = [],
+    /// A bare name (`password`) masks that key at any depth. A path (`$.user.*.pin`, `$.items[*].key`)
+    /// masks only there; `*` stands for any one key or index.
+    json_paths: Vec<str> = [],
+    /// Exact values to mask wherever they appear, such as the current environment's tokens.
+    values: Vec<str> = [],
+}
+
+const SECRET_HEADERS: [str; 8] = [
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "api-key", "x-auth-token", "x-csrf-token",
+]
+
+const SECRET_KEYS: [str; 14] = [
+    "password", "passwd", "secret", "token", "access_token", "refresh_token", "id_token",
+    "client_secret", "api_key", "apikey", "private_key", "authorization", "session_token", "x-api-key",
+]
+
+pub fn Policy.default() -> Policy {
+    let p = Policy {}
+    for h in SECRET_HEADERS { p.headers.push(h.clone()) }
+    for k in SECRET_KEYS { p.json_paths.push(k.clone()) }
+    p
+}
+
+/// Whether an environment variable's name says that its value is a secret.
+pub fn is_secret_name(name: str) -> bool {
+    let n = wb.lower(name)
+    for word in ["token", "secret", "password", "passwd", "api_key", "apikey", "credential", "private", "auth", "cookie", "session"] {
+        if n.contains(word) { return true }
+    }
+    false
+}
+
+/// The policy plus the secret values of `env`. Values under 4 bytes are skipped: masking `1` would ruin every body.
+pub fn Policy.with_env(p: Policy, env: wb.Environment) -> Policy {
+    let out = p.clone()
+    for v in env.vars {
+        if is_secret_name(v.name) && v.value.len() >= 4 { out.values.push(v.value.clone()) }
+    }
+    // Longest first, so a value that contains another is masked whole.
+    out.values.sort_by({ (a: str, b: str) -> Ordering => match b.len().cmp(a.len()) { .Equal => a.cmp(b), o => o } })
+    out
+}
+
+fn is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~' || b == '+' || b == '/' || b == '='
+}
+
+/// Masks what follows `Bearer ` or `Basic `, in any case.
+fn mask_scheme(text: str, scheme: str) -> str {
+    let low = wb.lower(text)
+    let out = ""
+    let from: u64 = 0
+    while true {
+        let hit = low.find_from(scheme, from) ?? break
+        let start = hit + scheme.len()
+        let end = start
+        while end < text.len() && is_token_byte(text.byte(end)) { end += 1 }
+        out.push(text[from..start])
+        // Short words after "basic" are prose, not credentials.
+        if end - start >= 6 { out.push(wb.MASK) } else { out.push(text[start..end]) }
+        from = end
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Masks bearer and basic credentials and the policy's exact values in free text.
+pub fn mask_text(text: str, p: Policy) -> str {
+    let out = mask_scheme(text, "bearer ")
+    out = mask_scheme(out, "basic ")
+    for v in p.values { if !v.is_empty() { out = out.replace(v, wb.MASK) } }
+    out
+}
+
+/// `accessToken`, `access-token` and `ACCESS_TOKEN` are all `accesstoken`.
+fn plain_name(name: str) -> str { wb.lower(name).replace("_", "").replace("-", "") }
+
+fn key_is_secret(p: Policy, key: str) -> bool {
+    let k = plain_name(key)
+    for path in p.json_paths {
+        if !path.starts_with("$") && plain_name(path) == k { return true }
+    }
+    false
+}
+
+/// Header names nobody listed but that say what they hold, such as `X-Hub-Signature-256` or `X-Gitlab-Token`.
+fn is_secret_header(name: str) -> bool {
+    for word in ["authorization", "cookie", "token", "secret", "password", "api-key", "apikey", "signature"] {
+        if name.contains(word) { return true }
+    }
+    false
+}
+
+/// Free text, or a URL with its own places for secrets.
+fn mask_value(text: str, p: Policy) -> str {
+    if text.contains("://") && !text.contains(" ") && !text.contains("\n") { mask_url(text, p) } else { mask_text(text, p) }
+}
+
+/// Splits `$.a[*].b` into `a`, `*`, `b`.
+pub fn path_steps(path: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = ""
+    for i in 1..path.len() {
+        let b = path.byte(i)
+        if b == '.' || b == '[' || b == ']' {
+            if !cur.is_empty() { out.push(cur.clone()) }
+            cur = ""
+        } else if path.is_char_boundary(i) {
+            let end = i + 1
+            while end < path.len() && !path.is_char_boundary(end) { end += 1 }
+            cur.push(path[i..end])
+        }
+    }
+    if !cur.is_empty() { out.push(cur) }
+    out
+}
+
+/// Whether the pattern `pat` names exactly the place `at`.
+pub fn path_matches(pat: Vec<str>, at: Vec<str>) -> bool {
+    if pat.len() != at.len() { return false }
+    for i in 0..pat.len() { if pat[i] != "*" && pat[i] != at[i] { return false } }
+    true
+}
+
+fn mask_json(v: std.json.Value, p: Policy, pats: Vec<Vec<str>>, mut at: Vec<str>) -> std.json.Value {
+    for pat in pats { if path_matches(pat, at) { return wb.codec.json.str_value(wb.MASK) } }
+    match v {
+        .Str { value } => {
+            // Echoed and queued payloads often carry JSON inside a JSON string.
+            let t = value.trim()
+            if t.starts_with("{") || t.starts_with("[") {
+                if wb.codec.json.parse_body(t) is .Some(inner) {
+                    let masked = mask_json(inner, p, pats, mut at)
+                    return if masked == inner { v.clone() } else { wb.codec.json.str_value(wb.codec.json.compact(masked)) }
+                }
+            }
+            wb.codec.json.str_value(mask_value(value, p))
+        }
+        .Number { value } => if p.values.contains(value.text) { wb.codec.json.str_value(wb.MASK) } else { v.clone() },
+        .List { items } => {
+            let out = Vec.new<std.json.Value>()
+            for i in 0..items.len() {
+                at.push("$i")
+                out.push(mask_json(items[i], p, pats, mut at))
+                at.truncate(at.len() - 1)
+            }
+            std.json.Value.List { items: out.items }
+        }
+        .Object { keys, values } => {
+            let out = Vec.new<std.json.Value>()
+            for i in 0..keys.len() {
+                at.push(keys[i].clone())
+                // `null` under a secret name holds no secret, and masking it would hide a real change.
+                if key_is_secret(p, keys[i]) && !(values[i] is .Null) {
+                    out.push(wb.codec.json.str_value(wb.MASK))
+                } else {
+                    out.push(mask_json(values[i], p, pats, mut at))
+                }
+                at.truncate(at.len() - 1)
+            }
+            std.json.Value.Object { keys: keys.clone(), values: out.items }
+        }
+        _ => v.clone(),
+    }
+}
+
+/// Masks secret names in `a=1&b=2` text, which covers query strings and form bodies.
+pub fn mask_pairs(text: str, p: Policy) -> str {
+    let out = ""
+    let first = true
+    for pair in text.split("&") {
+        if !first { out.push("&") }
+        first = false
+        let eq = pair.find("=") ?? pair.len()
+        if eq < pair.len() && key_is_secret(p, pair[0..eq]) {
+            out.push(pair[0..eq + 1])
+            out.push(wb.MASK)
+        } else { out.push(pair) }
+    }
+    out
+}
+
+/// Masks user info and secret query parameters in a URL.
+pub fn mask_url(url: str, p: Policy) -> str {
+    let out = url.clone()
+    let scheme = out.find("://") ?? out.len()
+    if scheme < out.len() {
+        let start = scheme + 3
+        let end = start
+        while end < out.len() && out.byte(end) != '/' && out.byte(end) != '?' && out.byte(end) != '#' { end += 1 }
+        let at = end
+        while at > start && out.byte(at - 1) != '@' { at -= 1 }
+        if at > start { out = "${out[0..start]}${wb.MASK}@${out[at..out.len()]}" }
+    }
+    let q = out.find("?") ?? out.len()
+    if q < out.len() {
+        let frag = out.find_from("#", q) ?? out.len()
+        out = "${out[0..q + 1]}${mask_pairs(out[q + 1..frag], p)}${out[frag..out.len()]}"
+    }
+    mask_text(out, p)
+}
+
+pub fn mask_headers(hs: Vec<wb.Header>, p: Policy) -> Vec<wb.Header> {
+    let out = Vec.new<wb.Header>()
+    for h in hs {
+        let n = wb.lower(h.name)
+        let secret = is_secret_header(n)
+        for s in p.headers { if wb.lower(s) == n { secret = true } }
+        let value = if secret && !h.value.is_empty() { wb.MASK.clone() } else { mask_value(h.value, p) }
+        out.push(wb.Header { name: h.name.clone(), value })
+    }
+    out
+}
+
+fn looks_like_form(text: str) -> bool {
+    text.contains("=") && !text.contains("\n") && !text.contains(" ") && !text.starts_with("<")
+}
+
+/// Masks `"name": value` in text that is not one whole JSON value: cut-off JSON, JSON lines, logs.
+pub fn mask_members(text: str, p: Policy) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '"' { i += 1; continue }
+        let end = string_end(text, i)
+        let j = skip_space(text, end)
+        if end < i + 2 || j >= text.len() || text.byte(j) != ':' || !key_is_secret(p, text[i + 1..end - 1]) { i = end; continue }
+        let start = skip_space(text, j + 1)
+        let stop = start
+        if start < text.len() && text.byte(start) == '"' { stop = string_end(text, start) }
+        else { while stop < text.len() && text.byte(stop) != ',' && text.byte(stop) != '}' && text.byte(stop) != '\n' { stop += 1 } }
+        if stop > start {
+            out.push(text[from..start])
+            out.push("\"${wb.MASK}\"")
+            from = stop
+        }
+        i = std.num.max(stop, i + 1)
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Just past the closing quote of the string that opens at `i`, or the end of the text.
+fn string_end(text: str, i: u64) -> u64 {
+    let j = i + 1
+    while j < text.len() {
+        if text.byte(j) == '\\' { j += 2; continue }
+        if text.byte(j) == '"' { return j + 1 }
+        j += 1
+    }
+    text.len()
+}
+
+fn skip_space(text: str, i: u64) -> u64 {
+    let j = i
+    while j < text.len() && (text.byte(j) == ' ' || text.byte(j) == '\t') { j += 1 }
+    j
+}
+
+/// Masks a body. JSON keeps its member order but is rewritten compactly only when something in it changed.
+pub fn mask_body(body: str, p: Policy) -> str {
+    match wb.codec.json.parse_body(body) {
+        .Some(v) => {
+            let pats = Vec.new<Vec<str>>()
+            for path in p.json_paths { if path.starts_with("$") { pats.push(path_steps(path)) } }
+            let at = Vec.new<str>()
+            let masked = mask_json(v, p, pats, mut at)
+            if masked == v { body.clone() } else { wb.codec.json.compact(masked) }
+        }
+        .None => mask_text(if looks_like_form(body) { mask_pairs(body, p) } else { mask_members(body, p) }, p),
+    }
+}
+
+/// A binary body is opaque text here, so the envelope is labelled instead of pretending that it was checked.
+pub fn mask_envelope(e: wb.Envelope, p: Policy) -> wb.Envelope {
+    let out = e.clone()
+    out.target = mask_url(e.target, p)
+    out.headers = mask_headers(e.headers, p)
+    if e.meta_value("encoding") == "base64" {
+        wb.set_header(mut out.meta, "redaction", "opaque-body")
+    } else { out.body = mask_body(e.body, p) }
+    let meta = Vec.new<wb.Header>()
+    for m in out.meta {
+        let value = if m.name == "response.body" { mask_body(m.value, p) }
+            else if m.name.starts_with("response.header.") {
+                let one: Vec<wb.Header> = [wb.Header { name: m.name[16..m.name.len()].clone(), value: m.value.clone() }]
+                mask_headers(one, p)[0].value.clone()
+            }
+            else { mask_text(m.value, p) }
+        meta.push(wb.Header { name: m.name.clone(), value })
+    }
+    out.meta = meta
+    out
+}
+
+pub fn mask_result(r: wb.ReplayResult, p: Policy) -> wb.ReplayResult {
+    let out = r.clone()
+    out.headers = mask_headers(r.headers, p)
+    out.body = mask_body(r.body, p)
+    out.error = mask_text(r.error, p)
+    out
+}

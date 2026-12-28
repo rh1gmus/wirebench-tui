@@ -1,0 +1,60 @@
+/// Files: whole-file reads, atomic writes, and captures read in chunks.
+namespace wirebench.io.files
+
+/// Collections are read whole, so they have a limit. Captures are streamed and do not.
+const MAX_WHOLE: u64 = 64 * 1024 * 1024
+
+pub fn why(e: std.sys.IoError) -> str { "${e.path}: ${e.kind.message()}" }
+
+/// Opens any supported file.
+pub fn load(path: str) -> wb.codec.collection.Workbook needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = wb.lower(path)
+    if p.ends_with(".jsonl") || p.ends_with(".ndjson") { return stream(path)? }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() > MAX_WHOLE {
+        return wb.codec.collection.Workbook { problems: [wb.Problem { line: 0, offset: 0, message: "larger than 64 MiB: only .jsonl files are read in parts" }] }
+    }
+    match (try std.text.from_utf8(bytes)) {
+        .Ok(text) => wb.codec.collection.load(path, text),
+        .Err(std.Malformed { at }) => wb.codec.collection.Workbook { problems: [wb.Problem { line: 0, offset: at, message: "not valid UTF-8" }] },
+    }
+}
+
+/// Reads a capture 64 KiB at a time, so memory holds one line and the parsed records, not the file.
+fn stream(path: str) -> wb.codec.collection.Workbook needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let r = wb.codec.capture.Reader.new()
+    let buf = std.bytes.Bytes.new()
+    while true {
+        buf.clear()
+        if std.sys.Fs.read_some(fd, mut buf)? == 0 { break }
+        r.feed(buf.view_of())
+    }
+    r.finish()
+    wb.codec.collection.from_reader(r)
+}
+
+/// Writes through a temporary file and a rename: readers see the old file or the new one, never half of one.
+pub fn write_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(path, text, .Ordered)?
+}
+
+pub fn results_text(rs: Vec<wb.ReplayResult>) -> str {
+    let out = ""
+    for r in rs { out.push(wb.codec.envelope.result_to_line(r)); out.push("\n") }
+    out
+}
+
+pub fn envelopes_text(es: Vec<wb.Envelope>) -> str {
+    let out = ""
+    for e in es { out.push(wb.codec.envelope.to_line(e)); out.push("\n") }
+    out
+}
+
+/// Adds one line to the end of a file. Each line goes out in a single write, so a crash can only cut the last one.
+pub fn append_line(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "$line\n")?
+}

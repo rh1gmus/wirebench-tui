@@ -1,0 +1,92 @@
+/// Streaming JSONL reader. Feed it chunks of any size; a bad line becomes a `Problem` and reading goes on.
+namespace wb.codec.capture
+
+/// A longer line is reported and skipped, so a file without newlines cannot use up the memory.
+pub const MAX_LINE: u64 = 32 * 1024 * 1024
+
+pub struct Reader {
+    envelopes: Vec<wb.Envelope> = [],
+    results: Vec<wb.ReplayResult> = [],
+    problems: Vec<wb.Problem> = [],
+    /// Bytes and lines consumed so far.
+    offset: u64 = 0,
+    line: u64 = 0,
+    priv rest: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv skipping: bool = false,
+}
+
+pub fn Reader.new() -> Reader { Reader {} }
+
+pub fn Reader.feed(mut r: Reader, chunk: [u8]) {
+    let from: u64 = 0
+    for i in 0..chunk.len() {
+        if chunk[i] == '\n' {
+            r.take(chunk[from..i])
+            r.end_line(true)
+            from = i + 1
+        }
+    }
+    r.take(chunk[from..chunk.len()])
+}
+
+fn Reader.take(mut r: Reader, part: [u8]) {
+    if r.skipping { r.offset += part.len(); return }
+    if r.rest.len() + part.len() > MAX_LINE {
+        r.problems.push(wb.Problem { line: r.line + 1, offset: r.offset, message: "line is longer than 32 MiB" })
+        r.offset += r.rest.len() + part.len()
+        r.rest.clear()
+        r.skipping = true
+        return
+    }
+    r.rest.push_bytes(part)
+}
+
+/// Call at the end of the file: a last line without a newline is read too, and reported if it was cut short.
+pub fn Reader.finish(mut r: Reader) { if r.rest.len() > 0 || r.skipping { r.end_line(false) } }
+
+fn Reader.end_line(mut r: Reader, newline: bool) {
+    r.line += 1
+    let start = r.offset
+    r.offset += r.rest.len() + (if newline { 1u64 } else { 0u64 })
+    if r.skipping { r.skipping = false; return }
+    let raw = std.mem.replace(mut r.rest, std.bytes.Bytes.new())
+    let bad = parse_line(mut r, raw.view_of())
+    if bad is .Some(b) {
+        let message = if newline { b.1.clone() } else { "${b.1} (the file ends inside this line)" }
+        r.problems.push(wb.Problem { line: r.line, offset: start + b.0, message })
+    }
+}
+
+fn parse_line(mut r: Reader, raw: [u8]) -> Option<(u64, str)> {
+    let text = try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { at } => return .Some((at, "not valid UTF-8")) }
+    if text.trim().is_empty() { return .None }
+    let v = try { wb.codec.json.parse(text)? } catch { wb.codec.json.BadJson { at } => return .Some((at, "not valid JSON")) }
+    if wb.codec.json.member(v, "envelope_id").is_some() {
+        match wb.codec.envelope.result_from_value(v) {
+            .Ok(x) => r.results.push(x),
+            .Err(m) => return .Some((0, m)),
+        }
+        return .None
+    }
+    match wb.codec.envelope.from_value(v) {
+        .Ok(e) => {
+            let e = e
+            if e.id.is_empty() { e.id = "line-${r.line}" }
+            r.envelopes.push(e)
+        }
+        .Err(m) => return .Some((0, m)),
+    }
+    .None
+}
+
+/// Numbers missing from the recorded `seq` values, as `(after, next)` pairs, and values that go backwards.
+pub fn gaps(es: Vec<wb.Envelope>) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    let last: Option<u64> = .None
+    for e in es {
+        let n = std.num.parse_u64(e.meta_value("seq")) ?? continue
+        if last is .Some(p) { if n <= p || n - p > 1 { out.push((p, n)) } }
+        last = .Some(n)
+    }
+    out
+}

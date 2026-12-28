@@ -1,0 +1,21 @@
+namespace wb
+
+test "protocol names round trip" {
+    for p in [Protocol.Http, .Grpc, .JsonRpc, .Webhook] {
+        assert Protocol.parse(p.name()) == Option.Some(p)
+    }
+    assert Protocol.parse("ftp").is_none()
+}
+
+test "headers are found and set without regard to case" {
+    let hs: Vec<Header> = [Header { name: "Content-Type", value: "a" }]
+    set_header(mut hs, "content-type", "b")
+    assert hs.len() == 1
+    assert find_header(hs, "CONTENT-TYPE") == Option.Some("b")
+}
+
+test "method falls back to the protocol" {
+    assert (Envelope { id: "1" }).method() == "GET"
+    assert (Envelope { id: "1", body: "x" }).method() == "POST"
+    assert (Envelope { id: "1", protocol: .Grpc }).method() == "POST"
+}

@@ -1,0 +1,90 @@
+namespace wb.engine.replay
+
+fn many(n: u64) -> Vec<wb.Envelope> {
+    let out = Vec.new<wb.Envelope>()
+    for i in 0..n { out.push(wb.Envelope { id: "$i", target: "http://h" }) }
+    out
+}
+fn ok(status: u64) -> wb.ReplayResult { wb.ReplayResult { envelope_id: "x", status_code: status } }
+
+test "no more than the cap run at once and all finish" {
+    let r = Replay.new(.{ concurrency: 2 }, many(5))
+    assert r.next(0) == .Start { item: 0 }
+    assert r.next(0) == .Start { item: 1 }
+    assert r.next(0) == .Blocked
+    r.finish(1, ok(200), 1)
+    assert r.next(1) == .Start { item: 2 }
+    assert r.next(1) == .Blocked
+    r.finish(0, ok(200), 2)
+    r.finish(2, ok(200), 2)
+    assert r.next(2) == .Start { item: 3 }
+    assert r.next(2) == .Start { item: 4 }
+    r.finish(3, ok(200), 3)
+    r.finish(4, ok(200), 3)
+    assert r.next(3) == .Finished
+    assert r.done() == 5
+}
+
+test "pacing spaces the starts" {
+    let r = Replay.new(.{ pace_ms: 100 }, many(2))
+    assert r.next(0) == .Start { item: 0 }
+    assert r.next(0) == .Wait { until: 100 }
+    assert r.next(100) == .Start { item: 1 }
+}
+
+test "retries back off, then give up" {
+    let r = Replay.new(.{ retries: 2, backoff_ms: 10 }, many(1))
+    assert r.next(0) == .Start { item: 0 }
+    r.finish(0, ok(503), 0)
+    assert r.next(0) == .Wait { until: 10 }
+    assert r.next(10) == .Start { item: 0 }
+    r.finish(0, ok(503), 10)
+    assert r.next(10) == .Wait { until: 30 }
+    assert r.next(30) == .Start { item: 0 }
+    r.finish(0, ok(503), 30)
+    assert r.next(30) == .Finished
+    assert r.results[0] is .Some(x) && x.status_code == 503
+}
+
+test "a POST is never repeated" {
+    let es = many(1)
+    es[0].body = "x"
+    let r = Replay.new(.{ retries: 3 }, es)
+    assert r.next(0) == .Start { item: 0 }
+    r.finish(0, ok(503), 0)
+    assert r.next(0) == .Finished
+}
+
+test "cancelling drops the queue and ignores late answers" {
+    let r = Replay.new(.{ concurrency: 1 }, many(3))
+    assert r.next(0) == .Start { item: 0 }
+    r.cancel()
+    r.finish(0, ok(200), 1)
+    assert r.next(1) == .Finished
+    assert r.results[0].is_none()
+}
+
+test "the same seed gives the same schedule, and any schedule ends" (seed: u64) {
+    let logs = Vec.new<str>()
+    for _ in 0..2 {
+        let r = Replay.new(.{ concurrency: 3, retries: 2, pace_ms: 7, jitter_ms: 20, seed }, many(12))
+        let log = ""
+        let now: u64 = 0
+        let busy = Vec.new<u64>()
+        let turns: u64 = 0
+        while true {
+            turns += 1
+            assert turns < 1000
+            match r.next(now) {
+                .Start { item } => { log.push("$item@$now ");  busy.push(item) }
+                .Wait { until } => { assert until > now; now = until }
+                .Blocked => { let i = busy[0]; busy = busy.slice(1, busy.len()); now += 5; r.finish(i, ok(if (i + seed) % 3 == 0 { 503 } else { 200 }), now) }
+                .Finished => break,
+            }
+            assert r.running() <= 3
+            if busy.len() > 0 && turns % 2 == 0 { let i = busy[0]; busy = busy.slice(1, busy.len()); r.finish(i, ok(200), now) }
+        }
+        logs.push(log)
+    }
+    assert logs[0] == logs[1]
+}
