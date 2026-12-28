@@ -13,6 +13,7 @@ pub const MUTE: u32 = 0x8f80b0
 pub const INK: u32 = 0xe4dcf5
 pub const BRIGHT: u32 = 0xf3ecff
 pub const LINK: u32 = 0xc98bff
+pub const INFO: u32 = 0x5cb8ff
 
 /// `t` percent of `hex` over `toward`.
 pub fn mix(hex: u32, toward: u32, t: u32) -> u32 {

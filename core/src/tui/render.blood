@@ -8,29 +8,36 @@ pub const MIN_H: u64 = 24
 struct Rect { x: u64, y: u64, w: u64, h: u64 }
 
 @derive(Copy)
-pub struct Layout { tiles: bool, list: Rect, request: Rect, response: Rect }
+pub struct Layout { roomy: bool, list: Rect, bar: Rect, request: Rect, response: Rect }
 
-/// The status tiles appear when there is room for them; below that the panes get every row.
+/// The list on the left; on the right the request line, its tabs and the response, as in Postman.
+/// `roomy` gives the tabs a line of their own. Below that they sit in the border and the panes get the rows.
 pub fn layout(w: u64, h: u64) -> Layout {
-    let tiles = w >= 100 && h >= 30
-    let top: u64 = if tiles { 7 } else { 1 }
-    let body = h - 1 - top
+    let roomy = w >= 100 && h >= 30
+    let body = h - 2
     let left = std.num.clamp(w * 28 / 100, 26, 56)
-    let upper = body / 2
+    let x = left + 1
+    let bar: u64 = 5
+    let upper = (body - bar) * 2 / 5
     Layout {
-        tiles,
-        list: Rect { x: 0, y: top, w: left, h: body },
-        request: Rect { x: left + 1, y: top, w: w - left - 1, h: upper },
-        response: Rect { x: left + 1, y: top + upper, w: w - left - 1, h: body - upper },
+        roomy,
+        list: Rect { x: 0, y: 1, w: left, h: body },
+        bar: Rect { x, y: 1, w: w - x, h: bar },
+        request: Rect { x, y: 1 + bar, w: w - x, h: upper },
+        response: Rect { x, y: 1 + bar + upper, w: w - x, h: body - bar - upper },
     }
 }
+
+/// Rows a pane uses above its content: the border, and the tabs with their underline when roomy.
+fn head_rows(roomy: bool) -> u64 { if roomy { 3 } else { 1 } }
 
 /// How far PgUp and PgDn move.
 pub fn page(w: u64, h: u64, focus: u64) -> u64 {
     if w < MIN_W || h < MIN_H { return 1 }
     let l = layout(w, h)
-    let r = if focus == 0 { l.list } else if focus == 1 { l.request } else { l.response }
-    std.num.max(r.h - 3, 1)
+    let head = head_rows(l.roomy)
+    let shown = if focus == 0 { l.list.h - 4 } else if focus == 1 { l.request.h - head - 1 } else { l.response.h - head - 2 }
+    std.num.max(shown, 2) - 1
 }
 
 pub fn render(st: wb.tui.state.State, w: u64, h: u64) -> wb.tui.frame.Frame {
@@ -43,10 +50,10 @@ pub fn render(st: wb.tui.state.State, w: u64, h: u64) -> wb.tui.frame.Frame {
     }
     let l = layout(w, h)
     top_bar(mut f, st)
-    if l.tiles { tiles(mut f, st) }
     list_pane(mut f, st, l.list)
-    request_pane(mut f, st, l.request)
-    response_pane(mut f, st, l.response)
+    request_bar(mut f, st, l.bar)
+    request_pane(mut f, st, l.request, l.roomy)
+    response_pane(mut f, st, l.response, l.roomy)
     footer(mut f, st)
     match st.mode {
         .Help => help_box(mut f),
@@ -60,49 +67,31 @@ fn ink(fg: u32) -> wb.tui.frame.Ink { .{ fg, bg: wb.tui.frame.PANEL } }
 fn strong(fg: u32) -> wb.tui.frame.Ink { .{ fg, bg: wb.tui.frame.PANEL, bold: true } }
 
 fn top_bar(mut f: wb.tui.frame.Frame, st: wb.tui.state.State) {
+    let bg = wb.tui.frame.BG
     let x: u64 = 1
     x += f.text(x, 0, "◉", .{ fg: wb.tui.frame.BRAND, bold: true }, 2)
     x += f.text(x, 0, if f.w >= 150 { " W I R E B E N C H" } else { " WIREBENCH" }, .{ fg: wb.tui.frame.BRIGHT, bold: true }, 30) + 2
-    x += f.pill(x, 0, "ENV: ${wb.tui.frame.clip(st.environments[st.env].name, 16)}", wb.tui.frame.BRAND, wb.tui.frame.BG) + 1
-    if st.busy() { x += f.pill(x, 0, "REPLAYING ${st.batch_done}/${st.batch_total}", wb.tui.frame.GO, wb.tui.frame.BG) + 1 }
-    else { x += f.pill(x, 0, "IDLE", wb.tui.frame.MUTE, wb.tui.frame.BG) + 1 }
+    if st.busy() { x += f.pill(x, 0, "REPLAYING ${st.batch_done}/${st.batch_total}", wb.tui.frame.GO, bg) + 1 }
+    else { x += f.pill(x, 0, "IDLE", wb.tui.frame.MUTE, bg) + 1 }
+    // On the right, where Postman has it: the environment.
     let mask = if st.unmask { "SECRETS SHOWN" } else { "MASKED" }
     let rx = f.w - 3 - wb.tui.frame.width(mask)
-    f.pill(rx, 0, mask, if st.unmask { wb.tui.frame.BAD } else { wb.tui.frame.GO }, wb.tui.frame.BG)
-    if rx > x + 12 {
-        let name = wb.tui.frame.clip(st.title, rx - x - 3)
-        f.put(rx - 2 - wb.tui.frame.width(name), 0, name, .{ fg: wb.tui.frame.MUTE }, f.w)
-    }
-}
-
-fn tile(mut f: wb.tui.frame.Frame, n: u64, title: str, value: str, sub: str, fg: u32) {
-    let tw = (f.w - 3) / 4
-    let x = n * (tw + 1)
-    let w = if n == 3 { f.w - x } else { tw }
-    f.box(x, 2, w, 4, title, false)
-    f.put(x + 2, 3, wb.tui.frame.clip(value, w - 4), strong(fg), w - 4)
-    f.put(x + 2, 4, wb.tui.frame.clip(sub, w - 4), ink(wb.tui.frame.MUTE), w - 4)
-}
-
-fn tiles(mut f: wb.tui.frame.Frame, st: wb.tui.state.State) {
-    let n = st.envelopes.len()
-    let sub = "${st.shown.len()} shown"
-    if st.problems > 0 { sub.push(" · ${st.problems} problems") }
-    tile(mut f, 0, "REQUESTS", "$n", sub, wb.tui.frame.INK)
-    let unsent = st.count(.Unsent) + st.count(.Running)
+    f.pill(rx, 0, mask, if st.unmask { wb.tui.frame.BAD } else { wb.tui.frame.GO }, bg)
+    let env = "ENV: ${wb.tui.frame.clip(st.environments[st.env].name, 16)} ▾"
+    let ex = rx - 3 - wb.tui.frame.width(env)
+    f.pill(ex, 0, env, wb.tui.frame.BRAND, bg)
+    // What the session has done so far, when there is room for it.
+    let sent = st.envelopes.len() - st.count(.Unsent) - st.count(.Running)
+    let sum = "$sent of ${st.envelopes.len()} sent"
+    let drift = st.count(.Drift)
     let refused = st.count(.Refused)
     let failed = st.count(.Failed)
-    tile(mut f, 1, "REPLAYED", "${n - unsent} / $n", "$refused refused · $failed failed", if failed > 0 { wb.tui.frame.BAD } else if n == unsent { wb.tui.frame.MUTE } else { wb.tui.frame.GO })
-    let drift = st.count(.Drift)
-    let same = st.count(.Same)
-    let value = if drift > 0 { "$drift drifted" } else if same > 0 { "none" } else { "–" }
-    let from = if st.baseline.is_empty() { "against recordings and last runs" } else { "against the baseline" }
-    tile(mut f, 2, "DRIFT", value, "$same same · $from", if drift > 0 { wb.tui.frame.WARN } else if same > 0 { wb.tui.frame.GO } else { wb.tui.frame.MUTE })
-    let last: Option<wb.ReplayResult> = match st.selected() { .Some(i) => st.results[i].clone(), .None => .None }
-    match last {
-        .Some(r) => tile(mut f, 3, "SELECTED", if r.error.is_empty() { "${r.status_code} · ${r.latency_ms} ms" } else { "no answer" }, size(r.body.len()), if !r.error.is_empty() { wb.tui.frame.BAD } else if r.status_code >= 400 { wb.tui.frame.WARN } else { wb.tui.frame.GO }),
-        .None => tile(mut f, 3, "SELECTED", "not sent", "r replays it", wb.tui.frame.MUTE),
-    }
+    if drift > 0 { sum.push(" · $drift drifted") }
+    if refused > 0 { sum.push(" · $refused refused") }
+    if failed > 0 { sum.push(" · $failed failed") }
+    if st.problems > 0 { sum.push(" · ${st.problems} problems in the file") }
+    let fg = if failed > 0 { wb.tui.frame.BAD } else if drift + refused + st.problems > 0 { wb.tui.frame.WARN } else { wb.tui.frame.MUTE }
+    if x + 1 + wb.tui.frame.width(sum) < ex { f.put(x + 1, 0, sum, .{ fg }, f.w) }
 }
 
 pub fn size(n: u64) -> str {
@@ -124,7 +113,32 @@ fn mark(m: wb.tui.state.Mark) -> (str, u32) {
 }
 
 fn tag(e: wb.Envelope) -> str {
-    match e.protocol { .Http => wb.tui.frame.pad(e.method(), 4), .Grpc => "gRPC", .JsonRpc => "RPC ", .Webhook => "HOOK" }
+    match e.protocol {
+        .Http => {
+            let m = e.method()
+            if m == "DELETE" { "DEL " } else if m == "PATCH" { "PTCH" } else if m == "OPTIONS" { "OPT " } else { wb.tui.frame.pad(m, 4) }
+        }
+        .Grpc => "gRPC",
+        .JsonRpc => "RPC ",
+        .Webhook => "HOOK",
+    }
+}
+
+/// Postman's colours for methods. The name is always beside them.
+fn method_color(e: wb.Envelope) -> u32 {
+    if e.protocol != .Http { return wb.tui.frame.LINK }
+    let m = e.method()
+    if m == "GET" { wb.tui.frame.GO }
+    else if m == "POST" { wb.tui.frame.WARN }
+    else if m == "PUT" { wb.tui.frame.INFO }
+    else if m == "DELETE" { wb.tui.frame.BAD }
+    else if m == "PATCH" { wb.tui.frame.LINK }
+    else { wb.tui.frame.MUTE }
+}
+
+fn label_of(st: wb.tui.state.State, i: u64) -> str {
+    let e = st.envelopes[i]
+    if e.meta_value("name").is_empty() && !st.unmask { wb.codec.redact.mask_url(e.target, wb.codec.redact.Policy.default()) } else { e.label() }
 }
 
 /// The first row to show so that `sel` stays visible.
@@ -135,53 +149,54 @@ fn window(n: u64, sel: u64, h: u64) -> u64 {
 
 fn list_pane(mut f: wb.tui.frame.Frame, st: wb.tui.state.State, r: Rect) {
     f.box(r.x, r.y, r.w, r.h, "REQUESTS", st.focus == 0)
-    let filtered = !st.query.is_empty() || st.protocol.is_some() || st.status != .All
-    let rows = r.h - 2 - (if filtered { 2u64 } else { 0u64 })
     let wide = r.w - 4
+    // The search box.
+    let filtered = !st.query.is_empty() || st.protocol.is_some() || st.status != .All
+    f.fill(r.x + 1, r.y + 1, r.w - 2, 1, wb.tui.frame.BG)
+    if filtered {
+        let what = ""
+        if !st.query.is_empty() { what.push("/${st.query} ") }
+        if st.protocol is .Some(p) { what.push("${p.name()} ") }
+        match st.status { .All => {}, .Good => what.push("good "), .Drift => what.push("drift "), .Failed => what.push("failed "), .Unsent => what.push("unsent ") }
+        f.put(r.x + 2, r.y + 1, wb.tui.frame.clip("$what· ${st.shown.len()} of ${st.envelopes.len()}", wide), .{ fg: wb.tui.frame.WARN }, wide)
+    } else { f.put(r.x + 2, r.y + 1, "/ filter requests", .{ fg: wb.tui.frame.MUTE }, wide) }
+    // The file is the collection.
+    f.put(r.x + 2, r.y + 2, "▾ ${wb.tui.frame.clip(st.title, wide - 2)}", strong(wb.tui.frame.BRIGHT), wide)
+    let rows = r.h - 4
     if st.shown.is_empty() {
-        f.put(r.x + 2, r.y + 1, if st.envelopes.is_empty() { "no requests in this file" } else { "nothing matches: esc clears" }, ink(wb.tui.frame.MUTE), wide)
+        f.put(r.x + 3, r.y + 3, if st.envelopes.is_empty() { "no requests" } else { "no match: esc clears" }, ink(wb.tui.frame.MUTE), wide)
     }
     let from = window(st.shown.len(), st.cursor, rows)
     for n in 0..rows {
         if from + n >= st.shown.len() { break }
         let i = st.shown[from + n]
         let e = st.envelopes[i]
-        let y = r.y + 1 + n
+        let y = r.y + 3 + n
         let on = from + n == st.cursor
         let bg = if on { wb.tui.frame.mix(wb.tui.frame.BRAND, wb.tui.frame.PANEL, 18) } else { wb.tui.frame.PANEL }
         if on {
             f.fill(r.x + 1, y, r.w - 2, 1, bg)
             f.put(r.x + 1, y, "▌", .{ fg: wb.tui.frame.BRAND, bg }, 1)
         }
+        f.put(r.x + 3, y, tag(e), .{ fg: method_color(e), bg, bold: true }, 4)
         let m = mark(st.marks[i])
-        f.put(r.x + 2, y, m.0, .{ fg: m.1, bg, bold: true }, 1)
-        f.put(r.x + 4, y, tag(e), .{ fg: wb.tui.frame.LINK, bg }, 4)
         let code = match st.results[i] { .Some(x) => if x.error.is_empty() { "${x.status_code}" } else { "ERR" }, .None => "" }
-        let room = r.w - 11 - (if code.is_empty() { 0u64 } else { 4u64 })
-        let label = if e.meta_value("name").is_empty() && !st.unmask { wb.codec.redact.mask_url(e.target, wb.codec.redact.Policy.default()) } else { e.label() }
-        f.put(r.x + 9, y, wb.tui.frame.clip(label, room), .{ fg: if st.marks[i] == .Unsent && !on { wb.tui.frame.MUTE } else { wb.tui.frame.INK }, bg, bold: on }, room)
-        f.put(r.x + r.w - 5, y, code, .{ fg: m.1, bg }, 3)
-    }
-    if filtered {
-        let y = r.y + r.h - 3
-        f.put(r.x + 2, y, wb.tui.frame.repeat("─", wide), ink(wb.tui.frame.LINE), wide)
-        let what = ""
-        if !st.query.is_empty() { what.push("/${st.query} ") }
-        if st.protocol is .Some(p) { what.push("${p.name()} ") }
-        match st.status { .All => {}, .Good => what.push("good "), .Drift => what.push("drift "), .Failed => what.push("failed "), .Unsent => what.push("unsent ") }
-        f.put(r.x + 2, y + 1, wb.tui.frame.clip("$what· ${st.shown.len()} of ${st.envelopes.len()}", wide), ink(wb.tui.frame.WARN), wide)
+        let room = r.w - 12 - (if code.is_empty() { 0u64 } else { 4u64 })
+        f.put(r.x + 8, y, wb.tui.frame.clip(label_of(st, i), room), .{ fg: if on { wb.tui.frame.BRIGHT } else { wb.tui.frame.INK }, bg, bold: on }, room)
+        f.put(r.x + r.w - 7, y, code, .{ fg: m.1, bg }, 3)
+        f.put(r.x + r.w - 3, y, m.0, .{ fg: m.1, bg, bold: true }, 1)
     }
 }
 
-fn segs(mut f: wb.tui.frame.Frame, x: u64, y: u64, ss: Vec<wb.tui.state.Seg>, w: u64) {
+fn segs(mut f: wb.tui.frame.Frame, x: u64, y: u64, ss: Vec<wb.tui.state.Seg>, w: u64, bg: u32) {
     let used: u64 = 0
     for s in ss {
         if used >= w { break }
-        used += f.text(x + used, y, s.text, .{ fg: s.tone.fg, bg: wb.tui.frame.PANEL, bold: s.tone.bold }, w - used)
+        used += f.text(x + used, y, s.text, .{ fg: s.tone.fg, bg, bold: s.tone.bold }, w - used)
     }
     let full: u64 = 0
     for s in ss { full += wb.tui.frame.width(s.text) }
-    if full > w && w > 0 { f.put(x + w - 1, y, "…", ink(wb.tui.frame.MUTE), 1) }
+    if full > w && w > 0 { f.put(x + w - 1, y, "…", .{ fg: wb.tui.frame.MUTE, bg }, 1) }
 }
 
 fn rows(mut f: wb.tui.frame.Frame, r: Rect, top: u64, rs: Vec<wb.tui.state.Row>, scroll: u64) {
@@ -193,11 +208,11 @@ fn rows(mut f: wb.tui.frame.Frame, r: Rect, top: u64, rs: Vec<wb.tui.state.Row>,
         let row = rs[from + n]
         let y = r.y + top + n
         if row.split {
-            let half = (w - 3) / 2
-            segs(mut f, r.x + 2, y, row.segs, half)
+            let half = (w - 3) * row.left_pct / 100
+            segs(mut f, r.x + 2, y, row.segs, half, wb.tui.frame.PANEL)
             f.put(r.x + 2 + half, y, " │ ", ink(wb.tui.frame.LINE), 3)
-            segs(mut f, r.x + 5 + half, y, row.right, w - half - 3)
-        } else { segs(mut f, r.x + 2, y, row.segs, w) }
+            segs(mut f, r.x + 5 + half, y, row.right, w - half - 3, wb.tui.frame.PANEL)
+        } else { segs(mut f, r.x + 2, y, row.segs, w, wb.tui.frame.PANEL) }
     }
     if rs.len() > h {
         let last = std.num.min(from + h, rs.len())
@@ -206,36 +221,108 @@ fn rows(mut f: wb.tui.frame.Frame, r: Rect, top: u64, rs: Vec<wb.tui.state.Row>,
     }
 }
 
-fn request_pane(mut f: wb.tui.frame.Frame, st: wb.tui.state.State, r: Rect) {
-    let title = match st.selected() { .Some(i) => "REQUEST · ${st.envelopes[i].protocol.name()} · ${wb.tui.frame.clip(st.envelopes[i].id, r.w / 2)}", .None => "REQUEST" }
-    f.box(r.x, r.y, r.w, r.h, title, st.focus == 1)
-    rows(mut f, r, 1, st.request_rows, st.scroll[0])
+/// The open request, its method and target, and the Send button.
+fn request_bar(mut f: wb.tui.frame.Frame, st: wb.tui.state.State, r: Rect) {
+    let panel = wb.tui.frame.PANEL
+    let button: u64 = 12
+    let w = r.w - button - 1
+    let y = r.y + 1
+    f.box(r.x, y, w, 3, "", false)
+    let busy = st.busy()
+    let fill = if busy { wb.tui.frame.WARN } else { wb.tui.frame.BRAND }
+    f.fill(r.x + w + 1, y, button, 3, fill)
+    f.put(r.x + w + 2, y + 1, if busy { " Cancel  c" } else { "  Send  r" }, .{ fg: if busy { wb.tui.frame.BG } else { wb.tui.frame.BRIGHT }, bg: fill, bold: true }, button - 1)
+    let .Some(i) = st.selected() else { f.put(r.x + 1, r.y, "no request selected", .{ fg: wb.tui.frame.MUTE }, r.w); return }
+    let e = st.envelopes[i]
+    let color = method_color(e)
+    // The tab of the open request, then where it comes from.
+    f.put(r.x, r.y, "▌", .{ fg: wb.tui.frame.BRAND, bg: panel }, 1)
+    let name = wb.tui.frame.clip(label_of(st, i), r.w / 2)
+    let x = r.x + 1 + f.text(r.x + 1, r.y, tag(e), .{ fg: color, bg: panel, bold: true }, 4)
+    x += f.text(x, r.y, " $name ", .{ fg: wb.tui.frame.BRIGHT, bg: panel, bold: true }, r.w - 6)
+    let from = "${e.protocol.name()} · ${e.id}"
+    if x + 2 + wb.tui.frame.width(from) < f.w { f.put(f.w - 1 - wb.tui.frame.width(from), r.y, from, .{ fg: wb.tui.frame.MUTE }, r.w) }
+    // The method, a rule, the target.
+    let method = wb.tui.frame.clip(e.method(), 8)
+    let mx = r.x + 2 + f.text(r.x + 2, y + 1, method, .{ fg: color, bg: panel, bold: true }, 8) + 1
+    f.put(mx, y, "┬", ink(wb.tui.frame.LINE), 1)
+    f.put(mx, y + 1, "│", ink(wb.tui.frame.LINE), 1)
+    f.put(mx, y + 2, "┴", ink(wb.tui.frame.LINE), 1)
+    segs(mut f, mx + 2, y + 1, st.url.segs, r.x + w - 2 - (mx + 1), panel)
+    segs(mut f, r.x + 2, y + 3, st.resolved.segs, r.w - 3, wb.tui.frame.BG)
 }
 
-fn response_pane(mut f: wb.tui.frame.Frame, st: wb.tui.state.State, r: Rect) {
-    let title = match st.view { .Response => "RESPONSE", .Unified => "DIFF · UNIFIED", .Split => "DIFF · SIDE BY SIDE" }
-    f.box(r.x, r.y, r.w, r.h, title, st.focus == 2)
-    let w = r.w - 4
-    let .Some(i) = st.selected() else { return }
-    if st.marks[i] == .Running { f.put(r.x + 2, r.y + 1, "waiting for the answer…", ink(wb.tui.frame.BRAND), w); return }
-    let .Some(res) = st.results[i].clone() else {
-        f.put(r.x + 2, r.y + 1, "not sent yet: r replays it, R replays the whole list", ink(wb.tui.frame.MUTE), w)
-        return
-    }
+/// The tabs of a pane: in its border, or on a line of their own above an underline when `roomy`.
+fn tabs(mut f: wb.tui.frame.Frame, r: Rect, roomy: bool, focused: bool, names: Vec<str>, on: u64) {
+    let y = if roomy { r.y + 1 } else { r.y }
+    let line = if focused { wb.tui.frame.BRAND } else { wb.tui.frame.LINE }
+    if roomy { f.put(r.x, r.y + 2, "├${wb.tui.frame.repeat("─", r.w - 2)}┤", ink(line), r.w) }
     let x = r.x + 2
-    let y = r.y + 1
-    if res.error.is_empty() { x += f.pill(x, y, "${res.status_code}", if res.status_code >= 400 { wb.tui.frame.WARN } else { wb.tui.frame.GO }, wb.tui.frame.PANEL) + 1 }
-    else { x += f.pill(x, y, "NO ANSWER", wb.tui.frame.BAD, wb.tui.frame.PANEL) + 1 }
-    x += f.text(x, y, "${res.latency_ms} ms · ${size(res.body.len())} ", ink(wb.tui.frame.MUTE), w) + 1
-    match st.report {
-        .Some(d) => {
-            let n = d.header_changes.len() + d.body_hunks.len() + (if d.status_before != d.status_after { 1u64 } else { 0u64 })
-            let label = if d.matched { "SAME AS ${st.base_name}" } else { "$n CHANGED SINCE ${st.base_name}" }
-            if x + wb.tui.frame.width(label) + 2 < r.x + r.w - 1 { let _ = f.pill(x, y, label, if d.matched { wb.tui.frame.GO } else { wb.tui.frame.WARN }, wb.tui.frame.PANEL) }
-        }
-        .None => {}
+    let end = r.x + r.w - 1
+    for n in 0..names.len() {
+        let len = wb.tui.frame.width(names[n]) + 2
+        if x + len > end { return }
+        if n == on && !roomy { f.pill(x, y, names[n], wb.tui.frame.BRIGHT, wb.tui.frame.BRAND) }
+        else { f.put(x, y, " ${names[n]} ", if n == on { strong(wb.tui.frame.BRIGHT) } else { ink(wb.tui.frame.MUTE) }, len) }
+        if n == on && roomy { f.put(x, r.y + 2, wb.tui.frame.repeat("━", len), strong(wb.tui.frame.BRAND), len) }
+        x += len + (if roomy { 1u64 } else { 0u64 })
     }
-    rows(mut f, r, 2, st.response_rows, st.scroll[1])
+}
+
+fn counted(name: str, n: u64) -> str { if n == 0 { name.clone() } else { "$name ($n)" } }
+
+fn request_pane(mut f: wb.tui.frame.Frame, st: wb.tui.state.State, r: Rect, roomy: bool) {
+    f.box(r.x, r.y, r.w, r.h, "", st.focus == 1)
+    let on: u64 = match st.tab() { .Params => 0, .Headers => 1, .Body => 2, .Variables => 3 }
+    let c = st.tab_counts
+    tabs(mut f, r, roomy, st.focus == 1, [counted("Params", c[0]), counted("Headers", c[1]), if c[2] > 0 { "Body ●" } else { "Body" }, counted("Variables", c[3])], on)
+    rows(mut f, r, head_rows(roomy), st.request_rows, st.scroll[0])
+}
+
+/// A short message in the middle of an empty pane.
+fn centred(mut f: wb.tui.frame.Frame, r: Rect, top: u64, text: str, fg: u32) {
+    let s = wb.tui.frame.clip(text, r.w - 4)
+    f.put(r.x + (r.w - wb.tui.frame.width(s)) / 2, r.y + top + (r.h - 1 - top) / 2, s, ink(fg), r.w - 4)
+}
+
+fn reason(code: u64) -> str {
+    match code {
+        200 => " OK", 201 => " Created", 202 => " Accepted", 204 => " No Content",
+        301 => " Moved Permanently", 302 => " Found", 304 => " Not Modified",
+        400 => " Bad Request", 401 => " Unauthorized", 403 => " Forbidden", 404 => " Not Found", 405 => " Method Not Allowed",
+        409 => " Conflict", 422 => " Unprocessable Content", 429 => " Too Many Requests",
+        500 => " Internal Server Error", 502 => " Bad Gateway", 503 => " Service Unavailable", 504 => " Gateway Timeout",
+        _ => "",
+    }
+}
+
+fn response_pane(mut f: wb.tui.frame.Frame, st: wb.tui.state.State, r: Rect, roomy: bool) {
+    let focused = st.focus == 2
+    let top = head_rows(roomy)
+    f.box(r.x, r.y, r.w, r.h, "RESPONSE", focused)
+    let res: Option<wb.ReplayResult> = match st.selected() { .Some(i) => st.results[i].clone(), .None => .None }
+    let headers = match res { .Some(x) => x.headers.len(), .None => 0 }
+    let on: u64 = match st.view { .Response => 0, .Headers => 1, .Unified => 2, .Split => 3 }
+    // In the border the tabs start after the title.
+    let at = if roomy { r } else { Rect { x: r.x + 10, y: r.y, w: r.w - 10, h: r.h } }
+    tabs(mut f, at, roomy, focused, ["Body", counted("Headers", headers), "Diff", "Split"], on)
+    let .Some(i) = st.selected() else { return }
+    if st.marks[i] == .Running { centred(mut f, r, top, "waiting for the answer…", wb.tui.frame.BRAND); return }
+    let .Some(a) = res else { centred(mut f, r, top, "press r to send and see the response here", wb.tui.frame.MUTE); return }
+    let w = r.w - 4
+    let x = r.x + 2
+    let y = r.y + top
+    if a.error.is_empty() { x += f.pill(x, y, "${a.status_code}${reason(a.status_code)}", if a.status_code >= 400 { wb.tui.frame.WARN } else { wb.tui.frame.GO }, wb.tui.frame.PANEL) + 1 }
+    else { x += f.pill(x, y, "NO ANSWER", wb.tui.frame.BAD, wb.tui.frame.PANEL) + 1 }
+    x += f.text(x, y, "${a.latency_ms} ms · ${size(a.body.len())} ", ink(wb.tui.frame.MUTE), w) + 1
+    if st.report is .Some(d) {
+        let n = d.header_changes.len() + d.body_hunks.len() + (if d.status_before != d.status_after { 1u64 } else { 0u64 })
+        let long = if d.matched { "SAME AS ${st.base_name}" } else { "$n CHANGED SINCE ${st.base_name}" }
+        let fits = x + wb.tui.frame.width(long) + 2 < r.x + r.w - 1
+        let label = if fits { long } else if d.matched { "SAME" } else { "$n CHANGED" }
+        if x + wb.tui.frame.width(label) + 2 < r.x + r.w { let _ = f.pill(x, y, label, if d.matched { wb.tui.frame.GO } else { wb.tui.frame.WARN }, wb.tui.frame.PANEL) }
+    }
+    rows(mut f, r, top + 1, st.response_rows, st.scroll[1])
 }
 
 fn hints(mut f: wb.tui.frame.Frame, ks: [(str, str)]) {
@@ -284,8 +371,8 @@ fn footer(mut f: wb.tui.frame.Frame, st: wb.tui.state.State) {
         _ => {
             if !st.notice.is_empty() { f.put(1, y, st.notice, .{ fg: if st.notice_bad { wb.tui.frame.WARN } else { wb.tui.frame.GO } }, f.w - 2); return }
             if st.busy() { hints(mut f, [("c", "cancel"), ("↑↓", "move"), ("tab", "pane"), ("d", "diff"), ("?", "help"), ("q", "quit")]); return }
-            if st.focus == 0 { hints(mut f, [("j/k", "move"), ("r", "replay"), ("R", "all"), ("d", "diff"), ("e", "env"), ("s", "save"), ("/", "filter"), ("?", "help"), ("q", "quit"), ("x", "export"), ("i", "edit request"), ("n", "next env"), ("tab", "pane")]) }
-            else { hints(mut f, [("j/k", "scroll"), ("pgup/pgdn", "page"), ("d", "diff"), ("v", "raw"), ("m", "secrets"), ("tab", "pane"), ("?", "help"), ("q", "quit")]) }
+            if st.focus == 0 { hints(mut f, [("j/k", "move"), ("r", "send"), ("R", "send all"), ("d", "diff"), ("e", "env"), ("s", "save"), ("/", "filter"), ("?", "help"), ("q", "quit"), ("x", "export"), ("i", "edit request"), ("n", "next env"), ("tab", "pane")]) }
+            else { hints(mut f, [("←→", "tab"), ("j/k", "scroll"), ("r", "send"), ("i", "edit"), ("d", "diff"), ("v", "raw"), ("m", "secrets"), ("tab", "pane"), ("?", "help"), ("q", "quit")]) }
         }
     }
 }
@@ -320,11 +407,13 @@ fn form(mut f: wb.tui.frame.Frame, st: wb.tui.state.State) {
     f.put(x + 2, y + h - 2, wb.tui.frame.clip("masked fields: type to replace, ← or → to show and edit. Changes last for this session.", w - 4), ink(wb.tui.frame.MUTE), w - 4)
 }
 
-const HELP: [str; 13] = [
+const HELP: [str; 15] = [
     "j k ↑ ↓   move, or scroll the pane     tab  next pane",
-    "r         replay this request          R    replay the list",
+    "← →       next tab in the pane, or from the list to the request",
+    "1 2 3 4   params, headers, body, variables",
+    "r         send this request            R    send the whole list",
     "c         cancel a running replay      n    next environment",
-    "d         response, unified diff, side by side",
+    "d         response body, diff, side-by-side diff",
     "v         raw or pretty body           m    show or mask secrets",
     "e         edit the environment         i    edit the request",
     "s         save results, masked: a --baseline for later",

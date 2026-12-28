@@ -14,15 +14,26 @@ The brief (`PLAN.md`, section 3) names a grey palette. The owner then asked for 
 | `MUTE` | `#8f80b0` | labels, metadata |
 | `INK` | `#e4dcf5` | text |
 | `BRIGHT` | `#f3ecff` | titles |
-| `LINK` | `#c98bff` | methods, names |
+| `LINK` | `#c98bff` | names, keys, PATCH, non-HTTP protocols |
+| `INFO` | `#5cb8ff` | PUT |
 
 ## Layout
 
-- Row 0: `◉ WIREBENCH`, then pills for environment and activity, then the file and `MASKED` at the right.
-- Four tiles (requests, replayed, drift, selected) when the screen is at least 100×30. Below that the panes get the rows.
-- Left 28%: the list. Right: request over response, half each.
+Arranged like Postman, at the owner's request; the palette stays Blackice.
+
+- Row 0: `◉ WIREBENCH`, activity and session counts; at the right the environment (`ENV: name ▾`) and `MASKED`.
+- Left 28%: the list. A search box, the file as the collection, then one row per request: method, name, status code, mark.
+- Right, from the top: the open request's name; the request line (method, target, Send button) with the resolved target under it; the request pane (40% of the rest); the response pane.
+- Request tabs: Params, Headers, Body, Variables. Until one is chosen, the first with content is shown: body, then params, then headers.
+- Response tabs: Body, Headers, Diff, Split. Status, time and size sit under them.
+- At 100×30 and up, tabs have their own line with a `━` underline in `BRAND`. Below that they sit in the pane's border.
+- Params, headers and variables are KEY │ VALUE tables, the key taking 34%.
 - Last row: footer keys in `GO`, labels in `MUTE`, joined by ` · `. A notice or question takes its place in `WARN`.
 - Smallest size 80×24. Below it only `need 80×24, have W×H` shows.
+
+## Methods
+
+GET `GO`, POST `WARN`, PUT `INFO`, PATCH `LINK`, DELETE `BAD`, others `MUTE`. The method's name is always written, so colour is never the only sign. `{{VARIABLES}}` in the request line are `WARN`.
 
 ## Marks
 

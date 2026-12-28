@@ -33,7 +33,11 @@ pub enum Mark {
 }
 
 @derive(Copy, Eq, Show)
-pub enum View { Response, Unified, Split }
+pub enum View { Response, Headers, Unified, Split }
+
+/// The tabs of the request pane, in screen order.
+@derive(Copy, Eq, Show)
+pub enum Section { Params, Headers, Body, Variables }
 
 @derive(Copy, Eq, Show)
 pub enum StatusFilter { All, Good, Drift, Failed, Unsent }
@@ -53,8 +57,9 @@ pub struct Field {
 @derive(Copy, Eq)
 pub struct Tone { fg: u32 = wb.tui.frame.INK, bold: bool = false }
 pub struct Seg { text: str, tone: Tone = Tone {} }
-/// A line of a pane. `right` is used by the side-by-side view only.
-pub struct Row { segs: Vec<Seg> = [], right: Vec<Seg> = [], split: bool = false }
+/// A line of a pane. `right` is drawn only when `split`: in tables and in the side-by-side view.
+/// `left_pct` is the share of the width that the left column takes.
+pub struct Row { segs: Vec<Seg> = [], right: Vec<Seg> = [], split: bool = false, left_pct: u64 = 50 }
 
 pub struct State {
     title: str,
@@ -82,6 +87,8 @@ pub struct State {
     protocol: Option<wb.Protocol> = .None,
     status: StatusFilter = .All,
     view: View = .Response,
+    /// The request tab the user chose. Until then the tab with the most to say is shown.
+    section: Option<Section> = .None,
     raw: bool = false,
     unmask: bool = false,
 
@@ -92,6 +99,11 @@ pub struct State {
     notice_bad: bool = false,
     effects: Vec<Effect> = [],
 
+    /// The request line, with its variables marked, and what it resolves to.
+    url: Row = Row {},
+    resolved: Row = Row {},
+    /// How many entries each request tab holds, in `Section` order. The body counts as one.
+    tab_counts: Vec<u64> = [0, 0, 0, 0],
     request_rows: Vec<Row> = [],
     response_rows: Vec<Row> = [],
     report: Option<wb.DiffReport> = .None,
@@ -263,14 +275,68 @@ fn push_body(mut out: Vec<Row>, body: str, raw: bool) {
     if cut < text.len() { out.push(row([seg("… ${text.len() - cut} more bytes", wb.tui.frame.WARN)])) }
 }
 
+fn table_row(name: str, move value: Seg) -> Row {
+    Row { segs: [seg(name, wb.tui.frame.LINK)], right: [value], split: true, left_pct: 34 }
+}
+
+fn table_head() -> Row {
+    let t = Tone { fg: wb.tui.frame.MUTE, bold: true }
+    Row { segs: [Seg { text: "KEY", tone: t }], right: [Seg { text: "VALUE", tone: t }], split: true, left_pct: 34 }
+}
+
+fn value_seg(value: str) -> Seg { seg(value, if value.contains(wb.MASK) { wb.tui.frame.WARN } else { wb.tui.frame.INK }) }
+
 fn push_headers(mut out: Vec<Row>, hs: Vec<wb.Header>) {
-    for h in hs {
-        out.push(row([seg("${h.name}: ", wb.tui.frame.MUTE), seg(h.value, if h.value.contains(wb.MASK) { wb.tui.frame.WARN } else { wb.tui.frame.INK })]))
+    if hs.is_empty() { out.push(row([seg("no headers", wb.tui.frame.MUTE)])); return }
+    out.push(table_head())
+    for h in hs { out.push(table_row(h.name, value_seg(h.value))) }
+}
+
+/// The query of a target as names and values, as written: nothing is decoded.
+pub fn query_params(target: str) -> Vec<wb.Header> {
+    let out = Vec.new<wb.Header>()
+    let q = target.find("?") ?? target.len()
+    if q == target.len() { return out }
+    let text = target[q + 1..target.len()].clone()
+    let hash = text.find("#") ?? text.len()
+    let query = text[0..hash].clone()
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let eq = part.find("=") ?? part.len()
+        let value = if eq < part.len() { part[eq + 1..part.len()].clone() } else { "" }
+        out.push(wb.Header { name: part[0..eq].clone(), value })
     }
+    out
+}
+
+/// A target with each `{{NAME}}` in its own colour.
+fn target_segs(target: str) -> Vec<Seg> {
+    let out = Vec.new<Seg>()
+    let rest = target.clone()
+    while !rest.is_empty() {
+        let open = rest.find("{{") ?? rest.len()
+        if open > 0 { out.push(seg(rest[0..open].clone(), wb.tui.frame.BRIGHT)) }
+        if open == rest.len() { break }
+        let tail = rest[open..rest.len()].clone()
+        let close = tail.find("}}") ?? tail.len()
+        let end = std.num.min(close + 2, tail.len())
+        out.push(seg(tail[0..end].clone(), wb.tui.frame.WARN))
+        rest = tail[end..tail.len()].clone()
+    }
+    out
+}
+
+/// The request tab on screen: the chosen one, else the body, the query or the headers, whichever comes first.
+pub fn State.tab(st: State) -> Section {
+    if st.section is .Some(s) { return s }
+    if st.tab_counts[2] > 0 { .Body } else if st.tab_counts[0] > 0 { .Params } else { .Headers }
 }
 
 /// Rebuilds the text of the two right-hand panes. Called when what they show changes, not on every frame.
 pub fn State.refresh(mut st: State) {
+    st.url = Row {}
+    st.resolved = Row {}
+    st.tab_counts = [0, 0, 0, 0]
     st.request_rows = Vec.new<Row>()
     st.response_rows = Vec.new<Row>()
     st.report = .None
@@ -280,47 +346,59 @@ pub fn State.refresh(mut st: State) {
     let env = st.current_env()
     let e = st.envelopes[i].clone()
     let shown = if st.unmask { e.clone() } else { wb.codec.redact.mask_envelope(e, p) }
-    let q = Vec.new<Row>()
-    q.push(row([Seg { text: "${e.method()} ", tone: Tone { fg: wb.tui.frame.GO, bold: true } }, seg(shown.target, wb.tui.frame.BRIGHT)]))
+    st.url = row(target_segs(shown.target))
     // The live preview: what would be sent with the chosen environment.
     match (try wb.codec.template.interpolate(e.target, env)) {
         .Ok(url) => if url != e.target {
-            q.push(row([seg("→ ", wb.tui.frame.BRAND), seg(if st.unmask { url } else { wb.codec.redact.mask_url(url, p) }, wb.tui.frame.LINK)]))
+            st.resolved = row([seg("→ ", wb.tui.frame.BRAND), seg(if st.unmask { url } else { wb.codec.redact.mask_url(url, p) }, wb.tui.frame.LINK)])
         },
-        .Err(err) => q.push(row([seg("→ ${err.message()}", wb.tui.frame.BAD)])),
+        .Err(err) => st.resolved = row([seg("→ ${err.message()}", wb.tui.frame.BAD)]),
     }
+    let params = query_params(shown.target)
     let used = wb.codec.template.names_used(e)
-    if !used.is_empty() {
-        q.push(head("VARIABLES · ${env.name}"))
-        for n in used {
-            match wb.codec.template.lookup(env, n) {
-                .Some(v) => {
-                    let hide = !st.unmask && wb.codec.redact.is_secret_name(n)
-                    q.push(row([seg("$n = ", wb.tui.frame.MUTE), if hide { seg(wb.MASK, wb.tui.frame.WARN) } else { seg(if st.unmask { v } else { wb.codec.redact.mask_url(v, p) }, wb.tui.frame.INK) }]))
+    st.tab_counts = [params.len(), shown.headers.len(), if e.body.is_empty() { 0u64 } else { 1u64 }, used.len()]
+    let q = Vec.new<Row>()
+    match st.tab() {
+        .Params => {
+            if params.is_empty() { q.push(row([seg("no query parameters", wb.tui.frame.MUTE)])) }
+            else {
+                q.push(table_head())
+                for x in params { q.push(table_row(x.name, value_seg(x.value))) }
+            }
+        }
+        .Headers => push_headers(mut q, shown.headers),
+        .Body => {
+            if e.meta_value("encoding") == "base64" { q.push(row([seg("base64, not masked", wb.tui.frame.WARN)])) }
+            push_body(mut q, shown.body, st.raw)
+        }
+        .Variables => {
+            if used.is_empty() { q.push(row([seg("this request uses no variables", wb.tui.frame.MUTE)])) }
+            else { q.push(table_head()) }
+            for n in used {
+                match wb.codec.template.lookup(env, n) {
+                    .Some(v) => {
+                        let hide = !st.unmask && wb.codec.redact.is_secret_name(n)
+                        q.push(table_row(n, if hide { seg(wb.MASK, wb.tui.frame.WARN) } else { value_seg(if st.unmask { v } else { wb.codec.redact.mask_url(v, p) }) }))
+                    }
+                    .None => q.push(table_row(n, seg("not set", wb.tui.frame.BAD))),
                 }
-                .None => q.push(row([seg("$n = ", wb.tui.frame.MUTE), seg("not set", wb.tui.frame.BAD)])),
             }
         }
     }
-    if !shown.headers.is_empty() { q.push(head("HEADERS")); push_headers(mut q, shown.headers) }
-    q.push(head(if e.meta_value("encoding") == "base64" { "BODY · base64, not masked" } else { "BODY" }))
-    push_body(mut q, shown.body, st.raw)
     st.request_rows = q
 
     let .Some(r) = st.results[i].clone() else { return }
     let base = base_for(st, i)
     st.base_name = base.0.clone()
     if base.1 is .Some(b) { st.report = .Some(wb.codec.diff.compare(b, r, st.diff, p)) }
-    st.response_rows = if st.view == .Response { response_rows(if st.unmask { r } else { wb.codec.redact.mask_result(r, p) }, st.raw) }
+    st.response_rows = if st.view == .Response || st.view == .Headers { response_rows(if st.unmask { r } else { wb.codec.redact.mask_result(r, p) }, st.raw, st.view == .Headers) }
         else { match st.report.clone() { .Some(d) => diff_rows(d, st.view == .Split), .None => [row([seg("nothing to compare with yet: replay again, or open with --baseline", wb.tui.frame.MUTE)])] } }
 }
 
-fn response_rows(r: wb.ReplayResult, raw: bool) -> Vec<Row> {
+fn response_rows(r: wb.ReplayResult, raw: bool, headers: bool) -> Vec<Row> {
     let out = Vec.new<Row>()
     if !r.error.is_empty() { out.push(row([seg(r.error, wb.tui.frame.BAD)])); if r.status_code == 0 { return out } }
-    if !r.headers.is_empty() { out.push(head("HEADERS")); push_headers(mut out, r.headers) }
-    out.push(head("BODY"))
-    push_body(mut out, r.body, raw)
+    if headers { push_headers(mut out, r.headers) } else { push_body(mut out, r.body, raw) }
     out
 }
 
@@ -545,6 +623,31 @@ fn replay(mut st: State, move items: Vec<u64>) {
     st.effects.push(.Replay { items })
 }
 
+fn show_section(mut st: State, n: u64) {
+    st.section = .Some(if n == 0 { Section.Params } else if n == 1 { Section.Headers } else if n == 2 { Section.Body } else { Section.Variables })
+    st.scroll[0] = 0
+    st.refresh()
+}
+
+fn show_view(mut st: State, v: View) {
+    st.view = v
+    st.scroll[1] = 0
+    st.refresh()
+}
+
+/// Moves `by` tabs along in the focused pane, wrapping. The list has none, so right leaves it for the request.
+fn turn_tab(mut st: State, by: u64) {
+    if st.focus == 0 { if by == 1 { st.focus = 1 }; return }
+    if st.focus == 1 {
+        let at: u64 = match st.tab() { .Params => 0, .Headers => 1, .Body => 2, .Variables => 3 }
+        show_section(mut st, (at + by) % 4)
+        return
+    }
+    let at: u64 = match st.view { .Response => 0, .Headers => 1, .Unified => 2, .Split => 3 }
+    let to = (at + by) % 4
+    show_view(mut st, if to == 0 { View.Response } else if to == 1 { View.Headers } else if to == 2 { View.Unified } else { View.Split })
+}
+
 fn browse(mut st: State, k: Key) {
     st.notice = ""
     match k {
@@ -554,8 +657,10 @@ fn browse(mut st: State, k: Key) {
         .PageDown => move_by(mut st, true, st.page),
         .Home => move_by(mut st, false, 1_000_000_000),
         .End => move_by(mut st, true, 1_000_000_000),
-        .Tab | .Right => st.focus = (st.focus + 1) % 3,
-        .BackTab | .Left => st.focus = (st.focus + 2) % 3,
+        .Tab => st.focus = (st.focus + 1) % 3,
+        .BackTab => st.focus = (st.focus + 2) % 3,
+        .Right => turn_tab(mut st, 1),
+        .Left => turn_tab(mut st, 3),
         .Enter => open_request(mut st),
         .Escape => if !st.query.is_empty() || st.protocol.is_some() || st.status != .All {
             st.query = ""
@@ -579,11 +684,8 @@ fn letter(mut st: State, c: u32) {
     else if c == 'r' { if st.selected() is .Some(i) { replay(mut st, [i]) } }
     else if c == 'R' { let all = st.shown.clone(); replay(mut st, all) }
     else if c == 'c' { if st.busy() { st.effects.push(.Cancel) } else { st.say("nothing is running", false) } }
-    else if c == 'd' {
-        st.view = match st.view { .Response => .Unified, .Unified => .Split, .Split => .Response }
-        st.scroll[1] = 0
-        st.refresh()
-    }
+    else if c >= '1' && c <= '4' { show_section(mut st, (c - '1').to_u64()) }
+    else if c == 'd' { show_view(mut st, match st.view { .Response | .Headers => View.Unified, .Unified => View.Split, .Split => View.Response }) }
     else if c == 'v' { st.raw = !st.raw; st.scroll = [0, 0]; st.refresh() }
     else if c == 'm' { st.unmask = !st.unmask; st.refresh() }
     else if c == 'n' {

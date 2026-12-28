@@ -30,7 +30,7 @@ test "secrets are masked until m is pressed" {
     let screen = all(render(st, 160, 50))
     assert !screen.contains("tok-123456") && !screen.contains("k3y")
     assert screen.contains("http://localhost:8080/users?api_key=[REDACTED]")
-    press(mut st, "m")
+    press(mut st, "m4")
     let open = all(render(st, 160, 50))
     assert open.contains("tok-123456") && open.contains("SECRETS SHOWN")
     press(mut st, "mj")
@@ -41,6 +41,46 @@ test "a missing variable shows before anything is sent" {
     let st = state()
     press(mut st, "jj")
     assert all(render(st, 120, 36)).contains("{{NOPE}} is not set")
+}
+
+test "the request line and its tabs follow the selected request" {
+    let st = state()
+    let first = all(render(st, 120, 36))
+    assert first.contains("GET │ {{BASE_URL}}/users?api_key=[REDACTED]") && first.contains("Send  r")
+    assert first.contains("Params (1)") && first.contains("Headers (2)") && first.contains("KEY") && first.contains("api_key")
+    press(mut st, "2")
+    assert all(render(st, 80, 24)).contains("application/json")
+    press(mut st, "4")
+    assert all(render(st, 80, 24)).contains("API_TOKEN")
+    st.section = .None
+    press(mut st, "j")
+    let post = all(render(st, 80, 24))
+    assert post.contains("Body ●") && post.contains("é日")
+}
+
+test "left and right turn the tabs of the focused pane" {
+    let st = state()
+    st.key(.Left)
+    assert st.focus == 0
+    st.key(.Right)
+    assert st.focus == 1 && st.tab() == .Params
+    st.key(.Left)
+    assert st.tab() == .Variables
+    st.key(.Right); st.key(.Right)
+    assert st.tab() == .Headers && st.focus == 1
+    st.key(.Tab); st.key(.Right)
+    assert st.focus == 2 && st.view == .Headers
+    let r = answer(200, "{}")
+    r.headers = [wb.Header { name: "X-Trace", value: "abc" }]
+    st.deliver(0, r)
+    let screen = all(render(st, 80, 24))
+    assert screen.contains("X-Trace") && screen.contains("200 OK")
+}
+
+test "query parameters are read as written" {
+    let ps = wb.tui.state.query_params("http://h/p?a=1&b&c=x=y&&d=#frag")
+    assert ps.len() == 4 && ps[1].name == "b" && ps[1].value == "" && ps[2].value == "x=y" && ps[3].value == ""
+    assert wb.tui.state.query_params("http://h/p").is_empty()
 }
 
 test "r sends one, R sends the list, c cancels" {
@@ -72,10 +112,10 @@ test "a second run is compared with the first, in every view" {
     assert st.marks[0] == .Drift
     press(mut st, "d")
     let u = all(render(st, 120, 36))
-    assert u.contains("DIFF · UNIFIED") && u.contains("- $$.n 1") && u.contains("+ $$.n 2") && u.contains("1 CHANGED SINCE last run")
+    assert u.contains("- $$.n 1") && u.contains("+ $$.n 2") && u.contains("1 CHANGED SINCE last run")
     press(mut st, "d")
     let s = all(render(st, 120, 36))
-    assert s.contains("SIDE BY SIDE") && s.contains(" │ $$.n 2")
+    assert s.contains(" │ $$.n 2")
     assert !u.contains("aaa") && !s.contains("bbb")
 }
 
@@ -163,7 +203,7 @@ test "saves and exports hold no secrets" {
 test "any keys in any order leave a drawable screen" (seed: u64) {
     let st = state()
     let x = seed + 1
-    let keys = "jkgGrRcdvmneipfsx/?q0é日 "
+    let keys = "jkgGrRcdvmneipfsx/?q01234é日 "
     let pool = Vec.new<wb.tui.state.Key>()
     for c in keys.chars() { pool.push(.Char(c)) }
     for k in [wb.tui.state.Key.Up, .Down, .Left, .Right, .PageUp, .PageDown, .Home, .End, .Enter, .Escape, .Tab, .BackTab, .Backspace, .Delete, .CtrlN, .CtrlU] { pool.push(k) }

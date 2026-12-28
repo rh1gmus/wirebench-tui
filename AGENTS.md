@@ -14,6 +14,7 @@ Offline-first Linux TUI workbench that inspects, edits, replays and diffs HTTP, 
 | `app/` | effectful Blood package: network, files, CLI, terminal host |
 | `fixtures/` | sample captures, collections and environments |
 | `tests/` | end-to-end script and its local mock servers |
+| `docs/` | screenshots for the README |
 
 The original brief is [PLAN.md](PLAN.md).
 
