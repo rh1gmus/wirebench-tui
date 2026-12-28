@@ -1,6 +1,6 @@
 # toolchain - what this machine and this Blood release can do
 
-Verified by running it; the evidence is in `stages/01_context/output/context-report.md`.
+Verified by running it.
 
 | Thing | Value |
 |---|---|

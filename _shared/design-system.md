@@ -1,6 +1,6 @@
 # design-system - RS Blackice, as in btwalk
 
-The brief (`PLAN.md`, section 3) names a grey palette. The owner then asked for the look of `/btwalk`, so this palette replaces it. The source is `/btwalk/app/internal/tui/render.go`; the values live in `core/src/tui/frame.blood`.
+The brief names a grey palette. The owner then asked for the look of `/btwalk`, so this palette replaces it. The source is `/btwalk/app/internal/tui/render.go`; the values live in `core/src/tui/frame.blood`.
 
 | Name | Hex | Use |
 |---|---|---|

@@ -6,7 +6,6 @@ Offline-first Linux TUI workbench that inspects, edits, replays and diffs HTTP, 
 
 | Folder | What it holds |
 |---|---|
-| `stages/` | the staged pipeline, in execution order |
 | `_shared/` | factory: toolchain, architecture, design system, CLI contract |
 | `_templates/` | blank contract starters |
 | `_tools/` | workspace checks (`links.py`) |
@@ -16,21 +15,15 @@ Offline-first Linux TUI workbench that inspects, edits, replays and diffs HTTP, 
 | `tests/` | end-to-end script and its local mock servers |
 | `docs/` | screenshots for the README |
 
-The original brief is [PLAN.md](PLAN.md).
+The brief (`PLAN.md`) and the pipeline (`stages/`) are kept locally and not published. Where they exist, `stages/CONTEXT.md` routes a changed brief, a passed stage or a status question.
 
 ## Route by what just happened
 
 | If | Go to | Then stop at |
 |---|---|---|
-| the brief changed | [00_intake](stages/00_intake/CONTEXT.md) | its check |
-| intake passed, or the toolchain changed | [01_context](stages/01_context/CONTEXT.md) | its check |
-| context passed | [02_plan](stages/02_plan/CONTEXT.md) | its check |
-| plan passed | [03_build](stages/03_build/CONTEXT.md) | its check |
-| build passed | [04_review](stages/04_review/CONTEXT.md) | its check |
 | changing pure code | [core](core/CONTEXT.md) | `blood test core` |
 | changing I/O, CLI or the terminal host | [app](app/CONTEXT.md) | `tests/e2e.sh` |
 | changing how it looks | [design system](_shared/design-system.md) | render tests in `core/` |
-| asked for status | scan `stages/*/output/` and any `check.md` | report what exists |
 
 ## The one rule
 
